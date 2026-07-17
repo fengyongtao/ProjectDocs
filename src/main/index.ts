@@ -1,0 +1,1281 @@
+﻿import { app, BrowserWindow, dialog, globalShortcut, ipcMain, screen, session, shell, WebContentsView } from 'electron';
+import { Menu, nativeImage, Tray } from 'electron';
+import type * as Electron from 'electron';
+import type {
+  BrowserWindowConstructorOptions,
+  HandlerDetails,
+  Rectangle,
+  WindowOpenHandlerResponse
+} from 'electron';
+import { stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AppSettingsStore } from './services/appSettingsStore';
+import { createDocumentPreview } from './services/documentPreview';
+import { sanitizeHotkeySettings } from './services/hotkeySettings';
+import { ProjectFileStore } from './services/projectFileStore';
+import { createProjectSharePackage } from './services/projectSharePackage';
+import {
+  createSimpleModeDockWindowOptions,
+  getSimpleModeDockBounds,
+  getSimpleModeDockProjectLabel
+} from './simpleModeDockWindow';
+import { applyMainWindowLayoutMode } from './windowLayoutMode';
+import { createMainWindowOptions, mainWindowBoundsForLayoutMode } from './windowOptions';
+import {
+  ONLINE_DOCUMENT_USER_AGENT,
+  ONLINE_DOCUMENT_WEBVIEW_PARTITION,
+  shouldOpenOnlineDocumentAuthWindow,
+  shouldUseOnlineDocumentNativeView
+} from '../shared/onlinePreview';
+import type {
+  AddOnlineDocumentInput,
+  AddRemoteDirectoryInput,
+  AppLayoutSettings,
+  CreateDirectoryInput,
+  HotkeySettings,
+  OnlineDocumentAuthEvent,
+  OnlineDocumentViewBounds,
+  RenameDirectoryInput,
+  RenameDocumentInput,
+  MoveDocumentInput,
+  SimpleModeDockAction,
+  SimpleModeDockMoveDelta,
+  SimpleModeDockSnapshot,
+  SimpleModeDockSnapshotInput
+} from '../shared/types';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+type SimpleModeDockOptions = {
+  hideMainWindow?: boolean;
+};
+
+const projectStore = new ProjectFileStore();
+let settingsStore: AppSettingsStore;
+let mainWindow: BrowserWindow | null = null;
+let simpleModeDockWindow: BrowserWindow | null = null;
+let appTray: Tray | null = null;
+let isQuittingFromTray = false;
+let simpleModeDockWindowLoadPromise: Promise<void> | null = null;
+let onlineDocumentView: WebContentsView | null = null;
+let onlineDocumentViewWindow: BrowserWindow | null = null;
+let onlineDocumentViewUrl: string | null = null;
+let onlineDocumentViewLoadedTargetUrl: string | null = null;
+let onlineDocumentViewVisibleRequested = false;
+let onlineDocumentViewIsNavigating = false;
+let onlineDocumentViewNavigationVersion = 0;
+const SIMPLE_MODE_DOCK_DELAY_MS = 450;
+const SIMPLE_MODE_DOCUMENT_OPEN_DOCK_SUPPRESSION_MS = 3000;
+const SIMPLE_MODE_MINIMIZE_DOCK_FOCUS_SUPPRESSION_MS = 1200;
+const SIMPLE_MODE_RESTORE_REPAINT_DELAY_MS = 80;
+let currentLayoutMode: AppLayoutSettings['mode'] = 'normal';
+let simpleModeDocked = false;
+let simpleModeDockInProgress = false;
+let simpleModeDockRestoreBounds: Rectangle | null = null;
+let simpleModeDockTimer: ReturnType<typeof setTimeout> | null = null;
+let simpleModeDocumentOpenDockSuppressedUntil = 0;
+let simpleModeMinimizeDockFocusSuppressedUntil = 0;
+let simpleModeDockSnapshot: SimpleModeDockSnapshot = createSimpleModeDockSnapshot({
+  projectName: null,
+  errorMessage: null
+});
+
+function createSimpleModeDockSnapshot(input: SimpleModeDockSnapshotInput): SimpleModeDockSnapshot {
+  const projectName = input.projectName?.trim() || null;
+  const errorMessage = input.errorMessage?.trim() || null;
+
+  return {
+    projectName,
+    projectLabel: getSimpleModeDockProjectLabel(projectName),
+    errorMessage
+  };
+}
+
+function loadRendererEntry(window: BrowserWindow, entryFileName: 'index.html' | 'dock.html'): Promise<void> {
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
+    if (entryFileName === 'index.html') {
+      return window.loadURL(process.env.ELECTRON_RENDERER_URL);
+    }
+
+    const baseUrl = process.env.ELECTRON_RENDERER_URL.endsWith('/')
+      ? process.env.ELECTRON_RENDERER_URL
+      : `${process.env.ELECTRON_RENDERER_URL}/`;
+    return window.loadURL(new URL(entryFileName, baseUrl).toString());
+  }
+
+  return window.loadFile(join(__dirname, '../renderer', entryFileName));
+}
+
+function getTrayIconPath(): string {
+  if (app.isPackaged) {
+    return join(process.resourcesPath, 'icon.ico');
+  }
+
+  return join(__dirname, '../../build/icon.ico');
+}
+
+function showMainWindowFromTray(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = ensureMainWindowForLayoutMode(currentLayoutMode);
+    return;
+  }
+
+  if (currentLayoutMode === 'simple') {
+    expandSimpleModeWindow(true);
+    return;
+  }
+
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function destroyAppTray(): void {
+  if (!appTray) {
+    return;
+  }
+
+  appTray.destroy();
+  appTray = null;
+}
+
+function quitFromTray(): void {
+  isQuittingFromTray = true;
+  globalShortcut.unregisterAll();
+  destroyAppTray();
+  app.exit(0);
+}
+
+function ensureAppTray(): Tray {
+  if (appTray) {
+    return appTray;
+  }
+
+  appTray = new Tray(nativeImage.createFromPath(getTrayIconPath()));
+  appTray.setToolTip('项目文档管理');
+  appTray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: '显示主窗口', click: showMainWindowFromTray },
+      { type: 'separator' },
+      { label: '退出', click: quitFromTray }
+    ])
+  );
+  appTray.on('click', showMainWindowFromTray);
+  appTray.on('double-click', showMainWindowFromTray);
+  return appTray;
+}
+
+function createWindow(mode: AppLayoutSettings['mode'] = 'normal'): BrowserWindow {
+  currentLayoutMode = mode;
+  mainWindow = new BrowserWindow(createMainWindowOptions(__dirname, 'preload/index.mjs', mode));
+  mainWindow.setMenu(null);
+  mainWindow.on('focus', handleMainWindowFocus);
+  mainWindow.on('blur', handleMainWindowBlur);
+  mainWindow.on('minimize', handleMainWindowMinimize);
+  mainWindow.on('close', handleMainWindowClose);
+
+  void loadRendererEntry(mainWindow, 'index.html').catch((error) => {
+    console.warn('Failed to load main renderer:', error);
+  });
+
+  mainWindow.on('closed', () => {
+    clearSimpleModeDockTimer();
+    simpleModeDocked = false;
+    simpleModeDockRestoreBounds = null;
+    hideOnlineDocumentView(mainWindow);
+    if (simpleModeDockWindow && !simpleModeDockWindow.isDestroyed()) {
+      simpleModeDockWindow.close();
+    }
+    mainWindow = null;
+  });
+
+  return mainWindow;
+}
+
+function ensureMainWindowForLayoutMode(mode: AppLayoutSettings['mode'] = 'normal'): BrowserWindow {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    currentLayoutMode = mode;
+    return mainWindow;
+  }
+
+  return createWindow(mode);
+}
+
+function handleMainWindowClose(event: Electron.Event): void {
+  if (isQuittingFromTray) {
+    return;
+  }
+
+  event.preventDefault();
+  if (currentLayoutMode === 'simple') {
+    hideOnlineDocumentView(mainWindow);
+    void dockMainWindowToEdge();
+    return;
+  }
+
+  clearSimpleModeDockTimer();
+  simpleModeDocked = false;
+  simpleModeDockRestoreBounds = null;
+  hideOnlineDocumentView(mainWindow);
+  if (simpleModeDockWindow && !simpleModeDockWindow.isDestroyed()) {
+    simpleModeDockWindow.hide();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.hide();
+  }
+}
+
+function handleOnlineDocumentWindowOpen(
+  window: BrowserWindow,
+  details: HandlerDetails
+): WindowOpenHandlerResponse {
+  if (shouldOpenOnlineDocumentAuthWindow(details.url)) {
+    return {
+      action: 'allow',
+      outlivesOpener: true,
+      createWindow: (options) => createOnlineDocumentAuthWindow(window, options, details.url).webContents
+    };
+  }
+
+  window.webContents.send('online-document:open-in-current-view', details.url);
+  loadOnlineDocumentViewUrl(window, details.url);
+  return { action: 'deny' };
+}
+
+function clearSimpleModeDockTimer(): void {
+  if (simpleModeDockTimer) {
+    clearTimeout(simpleModeDockTimer);
+    simpleModeDockTimer = null;
+  }
+}
+
+function suppressSimpleModeDocumentOpenDock(): void {
+  simpleModeDocumentOpenDockSuppressedUntil = Date.now() + SIMPLE_MODE_DOCUMENT_OPEN_DOCK_SUPPRESSION_MS;
+  clearSimpleModeDockTimer();
+}
+
+function isSimpleModeDocumentOpenDockSuppressed(): boolean {
+  return Date.now() < simpleModeDocumentOpenDockSuppressedUntil;
+}
+
+function suppressSimpleModeMinimizeDockFocus(): void {
+  simpleModeMinimizeDockFocusSuppressedUntil = Date.now() + SIMPLE_MODE_MINIMIZE_DOCK_FOCUS_SUPPRESSION_MS;
+  clearSimpleModeDockTimer();
+}
+
+function isSimpleModeMinimizeDockFocusSuppressed(): boolean {
+  return Date.now() < simpleModeMinimizeDockFocusSuppressedUntil;
+}
+
+function repaintMainWindowAfterDockRestore(window: BrowserWindow): void {
+  const repaint = (): void => {
+    if (window.isDestroyed() || window.webContents.isDestroyed() || !window.isVisible()) {
+      return;
+    }
+
+    forceMainWindowNativeResize(window);
+    window.webContents.invalidate();
+    if (window.webContents.isLoading()) {
+      window.webContents.once('did-finish-load', repaint);
+      return;
+    }
+
+    void window.webContents
+      .executeJavaScript("window.dispatchEvent(new Event('resize'));", true)
+      .catch((error) => {
+        console.warn('Failed to force main window repaint after dock restore:', error);
+      });
+  };
+
+  repaint();
+  setTimeout(() => {
+    repaint();
+  }, SIMPLE_MODE_RESTORE_REPAINT_DELAY_MS);
+}
+
+function forceMainWindowNativeResize(window: BrowserWindow): void {
+  const bounds = window.getBounds();
+  const [minimumWidth] = window.getMinimumSize();
+  const nudgedWidth = bounds.width > minimumWidth ? bounds.width - 1 : bounds.width + 1;
+  window.setBounds({ ...bounds, width: nudgedWidth });
+  window.setBounds(bounds);
+}
+
+function emitSimpleModeDockState(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+
+  mainWindow.webContents.send('window:simple-mode-dock-state-changed', simpleModeDocked);
+}
+
+function emitSimpleModeDockSnapshot(): void {
+  if (!simpleModeDockWindow || simpleModeDockWindow.isDestroyed()) {
+    return;
+  }
+
+  simpleModeDockWindow.webContents.send('window:simple-mode-dock-snapshot-changed', simpleModeDockSnapshot);
+}
+
+function isMainWindowSender(event: Electron.IpcMainInvokeEvent): boolean {
+  const senderWindow = BrowserWindow.fromWebContents(event.sender);
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && senderWindow === mainWindow);
+}
+
+function isSimpleModeDockWindowSender(event: Electron.IpcMainInvokeEvent): boolean {
+  const senderWindow = BrowserWindow.fromWebContents(event.sender);
+  return Boolean(simpleModeDockWindow && !simpleModeDockWindow.isDestroyed() && senderWindow === simpleModeDockWindow);
+}
+
+function ensureSimpleModeDockWindow(): BrowserWindow | null {
+  if (simpleModeDockWindow && !simpleModeDockWindow.isDestroyed()) {
+    return simpleModeDockWindow;
+  }
+
+  simpleModeDockWindow = new BrowserWindow(createSimpleModeDockWindowOptions(__dirname, 'preload/index.mjs'));
+  simpleModeDockWindow.setMenu(null);
+  simpleModeDockWindow.on('closed', () => {
+    simpleModeDockWindow = null;
+    simpleModeDockWindowLoadPromise = null;
+    if (simpleModeDocked) {
+      simpleModeDocked = false;
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+      emitSimpleModeDockState();
+    }
+  });
+  simpleModeDockWindowLoadPromise = loadRendererEntry(simpleModeDockWindow, 'dock.html').then(() => {
+    emitSimpleModeDockSnapshot();
+  });
+  return simpleModeDockWindow;
+}
+
+async function showSimpleModeDockWindow(sourceBounds: Rectangle): Promise<boolean> {
+  const dockWindow = ensureSimpleModeDockWindow();
+  if (!dockWindow || dockWindow.isDestroyed() || !simpleModeDockWindowLoadPromise) {
+    return false;
+  }
+
+  const display = screen.getDisplayMatching(sourceBounds);
+  dockWindow.setBounds(getSimpleModeDockBounds(sourceBounds, display.workArea));
+
+  try {
+    await simpleModeDockWindowLoadPromise;
+  } catch (error) {
+    console.warn('Failed to load simple mode dock renderer:', error);
+    return false;
+  }
+
+  if (dockWindow.isDestroyed()) {
+    return false;
+  }
+
+  dockWindow.show();
+  return true;
+}
+
+function moveSimpleModeDockAlongEdge(deltaY: number): void {
+  const dockWindow = simpleModeDockWindow;
+  if (!dockWindow || dockWindow.isDestroyed() || !simpleModeDocked || !Number.isFinite(deltaY)) {
+    return;
+  }
+
+  const currentBounds = dockWindow.getBounds();
+  const display = screen.getDisplayMatching(currentBounds);
+  const maxY = display.workArea.y + Math.max(0, display.workArea.height - currentBounds.height);
+  const x = display.workArea.x;
+  const y = Math.max(display.workArea.y, Math.min(currentBounds.y + deltaY, maxY));
+  dockWindow.setBounds({ x, y, width: currentBounds.width, height: currentBounds.height });
+}
+
+function resetSimpleModeDockState(): void {
+  clearSimpleModeDockTimer();
+  simpleModeDocked = false;
+  simpleModeDockRestoreBounds = null;
+  if (simpleModeDockWindow && !simpleModeDockWindow.isDestroyed()) {
+    simpleModeDockWindow.hide();
+  }
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    mainWindow.show();
+    repaintMainWindowAfterDockRestore(mainWindow);
+  }
+  emitSimpleModeDockState();
+}
+
+async function dockMainWindowToEdge(options: SimpleModeDockOptions = {}): Promise<void> {
+  if (
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    currentLayoutMode !== 'simple' ||
+    simpleModeDocked ||
+    simpleModeDockInProgress
+  ) {
+    return;
+  }
+
+  const window = mainWindow;
+  const shouldHideMainWindow = options.hideMainWindow ?? true;
+  clearSimpleModeDockTimer();
+  simpleModeDockInProgress = true;
+  const currentBounds = window.getBounds();
+
+  try {
+    const isDockShown = await showSimpleModeDockWindow(currentBounds);
+    if (!isDockShown) {
+      return;
+    }
+
+    simpleModeDockRestoreBounds = currentBounds;
+    simpleModeDocked = true;
+    emitSimpleModeDockState();
+    emitSimpleModeDockSnapshot();
+    if (shouldHideMainWindow && !window.isDestroyed()) {
+      window.hide();
+    }
+  } catch (error) {
+    console.warn('Failed to dock simple mode main window:', error);
+  } finally {
+    simpleModeDockInProgress = false;
+  }
+}
+
+function expandSimpleModeWindow(focusWindow: boolean): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+
+  if (currentLayoutMode !== 'simple') {
+    resetSimpleModeDockState();
+    return;
+  }
+
+  clearSimpleModeDockTimer();
+  const simpleBounds = mainWindowBoundsForLayoutMode('simple');
+  const restoreBounds = simpleModeDockRestoreBounds ?? mainWindow.getBounds();
+  const display = screen.getDisplayMatching(restoreBounds);
+  const width = Math.min(display.workArea.width, Math.max(simpleBounds.width, restoreBounds.width));
+  const height = Math.min(display.workArea.height, Math.max(simpleBounds.height, restoreBounds.height));
+  const maxX = display.workArea.x + Math.max(0, display.workArea.width - width);
+  const maxY = display.workArea.y + Math.max(0, display.workArea.height - height);
+
+  simpleModeDocked = false;
+  if (simpleModeDockWindow && !simpleModeDockWindow.isDestroyed()) {
+    simpleModeDockWindow.hide();
+  }
+  simpleModeDockRestoreBounds = {
+    x: Math.max(display.workArea.x, Math.min(restoreBounds.x, maxX)),
+    y: Math.max(display.workArea.y, Math.min(restoreBounds.y, maxY)),
+    width,
+    height
+  };
+  mainWindow.setMinimumSize(simpleBounds.minWidth, simpleBounds.minHeight);
+  mainWindow.setBounds(simpleModeDockRestoreBounds);
+  emitSimpleModeDockState();
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  repaintMainWindowAfterDockRestore(mainWindow);
+  if (focusWindow) {
+    mainWindow.focus();
+  }
+}
+
+function scheduleSimpleModeDock(delayMs = SIMPLE_MODE_DOCK_DELAY_MS): void {
+  if (!mainWindow || mainWindow.isDestroyed() || currentLayoutMode !== 'simple' || simpleModeDocked) {
+    return;
+  }
+
+  clearSimpleModeDockTimer();
+  simpleModeDockTimer = setTimeout(() => {
+    simpleModeDockTimer = null;
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFocused()) {
+      return;
+    }
+    void dockMainWindowToEdge();
+  }, delayMs);
+}
+
+function handleMainWindowFocus(): void {
+  if (currentLayoutMode === 'simple' && isSimpleModeMinimizeDockFocusSuppressed()) {
+    clearSimpleModeDockTimer();
+    return;
+  }
+
+  if (currentLayoutMode === 'simple' && simpleModeDocked) {
+    expandSimpleModeWindow(false);
+  }
+  clearSimpleModeDockTimer();
+}
+
+function handleMainWindowBlur(): void {
+  if (currentLayoutMode !== 'simple') {
+    return;
+  }
+
+  if (isSimpleModeDocumentOpenDockSuppressed()) {
+    const remainingSuppressionMs = simpleModeDocumentOpenDockSuppressedUntil - Date.now();
+    scheduleSimpleModeDock(Math.max(SIMPLE_MODE_DOCK_DELAY_MS, remainingSuppressionMs));
+    return;
+  }
+
+  scheduleSimpleModeDock();
+}
+
+function handleMainWindowMinimize(): void {
+  if (!mainWindow || mainWindow.isDestroyed() || currentLayoutMode !== 'simple') {
+    return;
+  }
+
+  suppressSimpleModeMinimizeDockFocus();
+  void dockMainWindowToEdge({ hideMainWindow: false });
+}
+
+function ensureMainWindowForDockAction(): BrowserWindow {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    return mainWindow;
+  }
+
+  currentLayoutMode = 'simple';
+  const window = createWindow('simple');
+  applyMainWindowLayoutMode(window, 'simple', { docked: false });
+  return window;
+}
+
+function sendMainWindowDockAction(action: SimpleModeDockAction): void {
+  const window = ensureMainWindowForDockAction();
+  const sendAction = (): void => {
+    if (!window.isDestroyed()) {
+      window.webContents.send('window:simple-mode-dock-action', action);
+    }
+  };
+
+  if (window.webContents.isLoading()) {
+    window.webContents.once('did-finish-load', sendAction);
+    return;
+  }
+
+  sendAction();
+}
+
+function showOnlineDocumentView(window: BrowserWindow, url: string, bounds: OnlineDocumentViewBounds): void {
+  const nextBounds = sanitizeOnlineDocumentViewBounds(bounds);
+  const view = ensureOnlineDocumentView(window);
+  view.setBounds(nextBounds);
+  onlineDocumentViewVisibleRequested = true;
+  loadOnlineDocumentViewUrlInPlace(view, url);
+}
+
+function loadOnlineDocumentViewUrl(window: BrowserWindow, url: string): void {
+  if (!onlineDocumentView || onlineDocumentViewWindow !== window || !url) {
+    return;
+  }
+
+  loadOnlineDocumentViewUrlInPlace(onlineDocumentView, url);
+}
+
+function loadOnlineDocumentViewUrlInPlace(view: WebContentsView, url: string): void {
+  if (onlineDocumentViewUrl === url) {
+    if (onlineDocumentViewLoadedTargetUrl === url) {
+      revealOnlineDocumentViewIfReady(view);
+    }
+    if (onlineDocumentViewIsNavigating) {
+      return;
+    }
+  }
+
+  onlineDocumentViewUrl = url;
+  onlineDocumentViewLoadedTargetUrl = null;
+  onlineDocumentViewIsNavigating = true;
+  const navigationVersion = ++onlineDocumentViewNavigationVersion;
+  view.setVisible(false);
+
+  void view.webContents
+    .loadURL(url)
+    .then(() => {
+      if (onlineDocumentView !== view || onlineDocumentViewNavigationVersion !== navigationVersion) {
+        return;
+      }
+
+      onlineDocumentViewIsNavigating = false;
+      onlineDocumentViewLoadedTargetUrl = url;
+      revealOnlineDocumentViewIfReady(view);
+    })
+    .catch((error) => {
+      if (onlineDocumentView === view && onlineDocumentViewNavigationVersion === navigationVersion) {
+        onlineDocumentViewIsNavigating = false;
+      }
+      console.warn('Failed to load online document view:', error);
+    });
+}
+
+function revealOnlineDocumentViewIfReady(view: WebContentsView): void {
+  if (
+    onlineDocumentView !== view ||
+    !onlineDocumentViewVisibleRequested ||
+    onlineDocumentViewIsNavigating ||
+    onlineDocumentViewLoadedTargetUrl !== onlineDocumentViewUrl
+  ) {
+    return;
+  }
+
+  view.setVisible(true);
+}
+
+function setOnlineDocumentViewBounds(window: BrowserWindow, bounds: OnlineDocumentViewBounds): void {
+  if (!onlineDocumentView || onlineDocumentViewWindow !== window) {
+    return;
+  }
+
+  onlineDocumentView.setBounds(sanitizeOnlineDocumentViewBounds(bounds));
+}
+
+function setOnlineDocumentViewVisible(window: BrowserWindow, visible: boolean): void {
+  if (!onlineDocumentView || onlineDocumentViewWindow !== window) {
+    return;
+  }
+
+  onlineDocumentViewVisibleRequested = visible;
+  if (!visible) {
+    onlineDocumentView.setVisible(false);
+    return;
+  }
+
+  revealOnlineDocumentViewIfReady(onlineDocumentView);
+}
+
+function hideOnlineDocumentView(window: BrowserWindow | null): void {
+  if (!onlineDocumentView || (window && onlineDocumentViewWindow !== window)) {
+    return;
+  }
+
+  if (onlineDocumentViewWindow && !onlineDocumentViewWindow.isDestroyed()) {
+    onlineDocumentViewWindow.contentView.removeChildView(onlineDocumentView);
+  }
+  onlineDocumentView.webContents.close();
+  onlineDocumentView = null;
+  onlineDocumentViewWindow = null;
+  onlineDocumentViewUrl = null;
+  onlineDocumentViewLoadedTargetUrl = null;
+  onlineDocumentViewVisibleRequested = false;
+  onlineDocumentViewIsNavigating = false;
+}
+
+function ensureOnlineDocumentView(window: BrowserWindow): WebContentsView {
+  if (onlineDocumentView && onlineDocumentViewWindow === window) {
+    if (!window.contentView.children.includes(onlineDocumentView)) {
+      window.contentView.addChildView(onlineDocumentView);
+    }
+    return onlineDocumentView;
+  }
+
+  hideOnlineDocumentView(onlineDocumentViewWindow);
+  onlineDocumentView = new WebContentsView({
+    webPreferences: {
+      partition: ONLINE_DOCUMENT_WEBVIEW_PARTITION,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true
+    }
+  });
+  onlineDocumentViewWindow = window;
+  onlineDocumentView.setVisible(false);
+  onlineDocumentView.webContents.setUserAgent(ONLINE_DOCUMENT_USER_AGENT);
+  onlineDocumentView.webContents.setWindowOpenHandler((details) => handleOnlineDocumentWindowOpen(window, details));
+  onlineDocumentView.webContents.on('did-finish-load', () => {
+    const currentUrl = onlineDocumentView?.webContents.getURL() ?? '';
+    if (shouldUseOnlineDocumentNativeView(currentUrl)) {
+      void persistOnlineDocumentSession();
+    }
+  });
+  window.contentView.addChildView(onlineDocumentView);
+  return onlineDocumentView;
+}
+
+function sanitizeOnlineDocumentViewBounds(bounds: OnlineDocumentViewBounds): Rectangle {
+  return {
+    x: Math.max(0, Math.round(bounds.x)),
+    y: Math.max(0, Math.round(bounds.y)),
+    width: Math.max(1, Math.round(bounds.width)),
+    height: Math.max(1, Math.round(bounds.height))
+  };
+}
+
+function createOnlineDocumentAuthWindow(
+  parentWindow: BrowserWindow,
+  options: BrowserWindowConstructorOptions,
+  initialUrl: string
+): BrowserWindow {
+  const authWindow = new BrowserWindow({
+    ...options,
+    parent: parentWindow,
+    width: 560,
+    height: 680,
+    minWidth: 420,
+    minHeight: 520,
+    show: true,
+    title: '浼佷笟寰俊璁よ瘉',
+    autoHideMenuBar: true,
+    webPreferences: {
+      ...options.webPreferences,
+      partition: ONLINE_DOCUMENT_WEBVIEW_PARTITION,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true
+    }
+  });
+
+  authWindow.webContents.setUserAgent(ONLINE_DOCUMENT_USER_AGENT);
+  sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-window-created', url: initialUrl });
+  let lastAuthWindowUrl = initialUrl;
+
+  const notifyReload = (): void => {
+    if (!parentWindow.isDestroyed()) {
+      parentWindow.webContents.send('online-document:reload-current-view');
+    }
+  };
+
+  const syncDocumentUrlFromAuthWindow = (url: string): void => {
+    if (!shouldUseOnlineDocumentNativeView(url) || parentWindow.isDestroyed()) {
+      return;
+    }
+
+    parentWindow.webContents.send('online-document:open-in-current-view', url);
+    loadOnlineDocumentViewUrl(parentWindow, url);
+  };
+
+  const finishAuthWindowAfterDocumentLoad = async (url: string): Promise<void> => {
+    if (!shouldUseOnlineDocumentNativeView(url) || parentWindow.isDestroyed()) {
+      return;
+    }
+
+    parentWindow.webContents.send('online-document:open-in-current-view', url);
+    loadOnlineDocumentViewUrl(parentWindow, url);
+    await persistOnlineDocumentSession();
+    sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-session-persisted', url });
+
+    if (!authWindow.isDestroyed()) {
+      authWindow.close();
+    }
+  };
+
+  authWindow.webContents.setWindowOpenHandler((details) => handleOnlineDocumentWindowOpen(parentWindow, details));
+  authWindow.webContents.on('did-navigate', (_event, url) => {
+    lastAuthWindowUrl = url;
+    sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-window-navigated', url });
+    syncDocumentUrlFromAuthWindow(url);
+  });
+  authWindow.webContents.on('did-finish-load', () => {
+    const currentUrl = authWindow.webContents.getURL();
+    lastAuthWindowUrl = currentUrl;
+    sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-window-loaded', url: currentUrl });
+    void finishAuthWindowAfterDocumentLoad(currentUrl);
+  });
+  authWindow.on('closed', () => {
+    sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-window-closed', url: lastAuthWindowUrl });
+    notifyReload();
+  });
+
+  return authWindow;
+}
+
+async function persistOnlineDocumentSession(): Promise<void> {
+  const onlineDocumentSession = session.fromPartition(ONLINE_DOCUMENT_WEBVIEW_PARTITION);
+  await onlineDocumentSession.cookies.flushStore();
+  onlineDocumentSession.flushStorageData();
+}
+
+function sendOnlineDocumentAuthEvent(
+  parentWindow: BrowserWindow,
+  event: Omit<OnlineDocumentAuthEvent, 'occurredAt'>
+): void {
+  if (parentWindow.isDestroyed()) {
+    return;
+  }
+
+  parentWindow.webContents.send('online-document:auth-event', {
+    ...event,
+    occurredAt: new Date().toISOString()
+  } satisfies OnlineDocumentAuthEvent);
+}
+
+function toggleMainWindow(): void {
+  if (!mainWindow) {
+    mainWindow = createWindow(currentLayoutMode);
+    return;
+  }
+
+  if (currentLayoutMode === 'simple') {
+    if (simpleModeDocked || mainWindow.isMinimized() || !mainWindow.isVisible()) {
+      expandSimpleModeWindow(true);
+      return;
+    }
+
+    void dockMainWindowToEdge();
+    return;
+  }
+
+  if (mainWindow.isMinimized() || !mainWindow.isVisible()) {
+    mainWindow.show();
+    mainWindow.restore();
+    mainWindow.focus();
+    return;
+  }
+
+  if (mainWindow.isFocused()) {
+    mainWindow.minimize();
+    return;
+  }
+
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+async function registerToggleShortcut(settings: HotkeySettings): Promise<void> {
+  globalShortcut.unregisterAll();
+  const hotkey = sanitizeHotkeySettings(settings);
+
+  if (!hotkey.enabled) {
+    return;
+  }
+
+  const registered = globalShortcut.register(hotkey.toggleWindowShortcut, toggleMainWindow);
+  if (!registered) {
+    throw new Error(`快捷键注册失败，可能已被其他程序占用：${hotkey.toggleWindowShortcut}`);
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('settings:get', async () => settingsStore.getSettings());
+
+  ipcMain.handle('settings:chooseWorkspace', async () => {
+    const result = await dialog.showOpenDialog({
+      title: '选择项目文档工作空间',
+      properties: ['openDirectory', 'createDirectory']
+    });
+
+    if (result.canceled || result.filePaths.length === 0) {
+      return settingsStore.getSettings();
+    }
+
+    const workspacePath = result.filePaths[0];
+    await projectStore.initializeWorkspace(workspacePath);
+    return settingsStore.updateSettings({ workspacePath, lastProjectId: null });
+  });
+
+  ipcMain.handle('settings:updateLayout', async (event, input: AppLayoutSettings) => {
+    const previousLayoutMode = currentLayoutMode;
+    const settings = await settingsStore.updateSettings({ layout: input });
+    currentLayoutMode = settings.layout.mode;
+    if (previousLayoutMode !== currentLayoutMode) {
+      resetSimpleModeDockState();
+    }
+    applyMainWindowLayoutMode(BrowserWindow.fromWebContents(event.sender), settings.layout.mode, {
+      docked: simpleModeDocked
+    });
+    return settings;
+  });
+
+  ipcMain.handle('settings:updateHotkey', async (_event, input: HotkeySettings) => {
+    const previousSettings = await settingsStore.getSettings();
+    const nextHotkey = sanitizeHotkeySettings(input);
+
+    try {
+      await registerToggleShortcut(nextHotkey);
+    } catch (error) {
+      await registerToggleShortcut(previousSettings.hotkey);
+      throw error;
+    }
+
+    return settingsStore.updateSettings({ hotkey: nextHotkey });
+  });
+
+  ipcMain.handle('window:set-simple-mode-docked', async (event, docked: boolean) => {
+    if (!isMainWindowSender(event)) {
+      return;
+    }
+
+    if (docked) {
+      await dockMainWindowToEdge();
+      return;
+    }
+
+    expandSimpleModeWindow(true);
+  });
+
+  ipcMain.handle('window:update-simple-mode-dock-snapshot', async (event, input: SimpleModeDockSnapshotInput) => {
+    if (!isMainWindowSender(event)) {
+      throw new Error('非法主窗口工具坞快照请求');
+    }
+
+    simpleModeDockSnapshot = createSimpleModeDockSnapshot(input);
+    emitSimpleModeDockSnapshot();
+  });
+
+  ipcMain.handle('window:get-simple-mode-dock-snapshot', async (event) => {
+    if (!isSimpleModeDockWindowSender(event)) {
+      throw new Error('非法工具坞快照请求');
+    }
+
+    return simpleModeDockSnapshot;
+  });
+
+  ipcMain.handle('window:request-simple-mode-dock-action', async (event, action: SimpleModeDockAction) => {
+    if (!isSimpleModeDockWindowSender(event)) {
+      throw new Error('非法工具坞操作请求');
+    }
+
+    if (action !== 'expand' && action !== 'openProjectList' && action !== 'openSettings') {
+      return;
+    }
+
+    ensureMainWindowForDockAction();
+    expandSimpleModeWindow(true);
+    if (action !== 'expand') {
+      sendMainWindowDockAction(action);
+    }
+  });
+
+  ipcMain.handle('window:move-simple-mode-dock-along-edge', async (event, delta: SimpleModeDockMoveDelta) => {
+    if (!isSimpleModeDockWindowSender(event)) {
+      throw new Error('非法工具坞移动请求');
+    }
+
+    moveSimpleModeDockAlongEdge(Number(delta?.deltaY));
+  });
+
+  ipcMain.handle('workspace:listProjects', async (_event, workspacePath: string) => {
+    return projectStore.listProjects(workspacePath);
+  });
+
+  ipcMain.handle('project:create', async (_event, workspacePath: string, name: string) => {
+    const project = await projectStore.createProject(workspacePath, name);
+    await settingsStore.updateSettings({ workspacePath, lastProjectId: project.id });
+    return project;
+  });
+
+  ipcMain.handle('project:open', async (_event, projectId: string) => {
+    const settings = await settingsStore.getSettings();
+    if (settings.workspacePath) {
+      await projectStore.listProjects(settings.workspacePath);
+    }
+    const details = await projectStore.loadProject(projectId);
+    await settingsStore.updateSettings({ lastProjectId: projectId });
+    return details;
+  });
+
+  ipcMain.handle('project:share', async (_event, projectId: string) => {
+    const details = await projectStore.loadProject(projectId);
+    const sharePackage = await createProjectSharePackage(details);
+    shell.showItemInFolder(sharePackage.zipPath);
+  });
+
+  ipcMain.handle('directory:create', async (_event, input: CreateDirectoryInput) => {
+    return projectStore.createDirectory(input);
+  });
+
+  ipcMain.handle('directory:rename', async (_event, input: RenameDirectoryInput) => {
+    return projectStore.renameDirectory(input);
+  });
+
+  ipcMain.handle(
+    'directory:delete',
+    async (_event, projectId: string, directoryId: string, allowNonEmpty: boolean) => {
+      return projectStore.deleteDirectory(projectId, directoryId, allowNonEmpty);
+    }
+  );
+
+  ipcMain.handle('directory:openInExplorer', async (_event, projectId: string, directoryId: string) => {
+    const details = await projectStore.loadProject(projectId);
+    const directory = details.treeNodes.find((candidate) => candidate.id === directoryId);
+    if (!directory) {
+      throw new Error('无法找到目录');
+    }
+    const errorMessage = await shell.openPath(projectStore.getDirectoryAbsolutePath(details, directory));
+    if (errorMessage) {
+      throw new Error(errorMessage);
+    }
+  });
+
+  ipcMain.handle('directory:chooseAndAddLocal', async (_event, input) => {
+    const result = await dialog.showOpenDialog({
+      title: '选择要添加的本地目录',
+      properties: ['openDirectory']
+    });
+
+    if (result.canceled || result.filePaths.length === 0) {
+      return projectStore.loadProject(input.projectId);
+    }
+
+    return projectStore.addLocalDirectory({
+      ...input,
+      sourceDirectoryPath: result.filePaths[0]
+    });
+  });
+
+  ipcMain.handle('directory:addLocalByPath', async (_event, input) => {
+    return projectStore.addLocalDirectoryByPath(input);
+  });
+
+  ipcMain.handle('directory:addRemote', async (_event, input: AddRemoteDirectoryInput) => {
+    return projectStore.addRemoteDirectory(input);
+  });
+
+  ipcMain.handle('document:chooseAndAddLocal', async (_event, input) => {
+    const result = await dialog.showOpenDialog({
+      title: '选择要添加的本地文档',
+      properties: ['openFile']
+    });
+
+    if (result.canceled || result.filePaths.length === 0) {
+      return projectStore.loadProject(input.projectId);
+    }
+
+    await projectStore.addLocalDocument({
+      ...input,
+      sourceFilePath: result.filePaths[0]
+    });
+    return projectStore.loadProject(input.projectId);
+  });
+
+  ipcMain.handle('document:addLocalByPath', async (_event, input) => {
+    return projectStore.addLocalDocumentByPath(input);
+  });
+
+  ipcMain.handle('document:addOnline', async (_event, input: AddOnlineDocumentInput) => {
+    await projectStore.addOnlineDocument(input);
+    return projectStore.loadProject(input.projectId);
+  });
+
+  ipcMain.handle('drag-drop:inspectPath', async (_event, path: string) => {
+    const droppedPath = path.trim();
+    const pathStats = await stat(droppedPath);
+    return {
+      path: droppedPath,
+      kind: pathStats.isDirectory() ? 'directory' : 'file',
+      isRemote: isUncPath(droppedPath),
+      name: basename(droppedPath)
+    };
+  });
+
+  ipcMain.handle('online-document:suggestTitle', async (_event, url: string) => {
+    return suggestOnlineDocumentTitle(url);
+  });
+
+  ipcMain.handle('document:open', async (event, projectId: string, documentId: string) => {
+    const details = await projectStore.loadProject(projectId);
+    const document = details.documents.find((candidate) => candidate.id === documentId);
+    if (!document) {
+      throw new Error('无法找到文档');
+    }
+
+    if (currentLayoutMode === 'simple' && isMainWindowSender(event)) {
+      suppressSimpleModeDocumentOpenDock();
+    }
+
+    if (document.kind === 'online') {
+      if (!document.url) {
+        throw new Error('在线文档缺少访问地址');
+      }
+      await shell.openExternal(document.url);
+    } else {
+      const errorMessage = await shell.openPath(projectStore.getDocumentAbsolutePath(details, document));
+      if (errorMessage) {
+        throw new Error(errorMessage);
+      }
+    }
+
+    return projectStore.markDocumentOpened(projectId, documentId);
+  });
+
+  ipcMain.handle('document:getPreview', async (_event, projectId: string, documentId: string) => {
+    const details = await projectStore.loadProject(projectId);
+    const document = details.documents.find((candidate) => candidate.id === documentId);
+    if (!document) {
+      throw new Error('无法找到文档');
+    }
+    return createDocumentPreview(details, document);
+  });
+
+  ipcMain.handle('document:openInExplorer', async (_event, projectId: string, documentId: string) => {
+    const details = await projectStore.loadProject(projectId);
+    const document = details.documents.find((candidate) => candidate.id === documentId);
+    if (!document) {
+      throw new Error('无法找到文档');
+    }
+    shell.showItemInFolder(projectStore.getDocumentAbsolutePath(details, document));
+  });
+
+  ipcMain.handle('document:rename', async (_event, input: RenameDocumentInput) => {
+    return projectStore.renameDocument(input);
+  });
+
+  ipcMain.handle('document:move', async (_event, input: MoveDocumentInput) => {
+    return projectStore.moveDocument(input);
+  });
+
+  ipcMain.handle('document:delete', async (_event, projectId: string, documentId: string) => {
+    return projectStore.deleteDocument(projectId, documentId);
+  });
+
+  ipcMain.handle('document:toggleFavorite', async (_event, projectId: string, documentId: string) => {
+    return projectStore.toggleFavorite(projectId, documentId);
+  });
+
+  ipcMain.handle('online-document-view:show', async (event, url: string, bounds: OnlineDocumentViewBounds) => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window) {
+      throw new Error('无法找到在线文档所属窗口');
+    }
+    showOnlineDocumentView(window, url, bounds);
+  });
+
+  ipcMain.handle('online-document-view:set-bounds', async (event, bounds: OnlineDocumentViewBounds) => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window) {
+      throw new Error('无法找到在线文档所属窗口');
+    }
+    setOnlineDocumentViewBounds(window, bounds);
+  });
+
+  ipcMain.handle('online-document-view:set-visible', async (event, visible: boolean) => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window) {
+      throw new Error('无法找到在线文档所属窗口');
+    }
+    setOnlineDocumentViewVisible(window, visible);
+  });
+
+  ipcMain.handle('online-document-view:hide', async (event) => {
+    hideOnlineDocumentView(BrowserWindow.fromWebContents(event.sender));
+  });
+}
+
+function isUncPath(path: string): boolean {
+  return path.startsWith('\\\\');
+}
+
+async function suggestOnlineDocumentTitle(url: string): Promise<string> {
+  const parsedUrl = new URL(url);
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('在线文档地址必须是 http 或 https 链接');
+  }
+
+  const fallbackTitle = deriveUrlTitle(parsedUrl);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
+  try {
+    const response = await fetch(parsedUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': ONLINE_DOCUMENT_USER_AGENT
+      }
+    });
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!response.ok || !contentType.toLocaleLowerCase().includes('text/html')) {
+      return fallbackTitle;
+    }
+
+    const html = await response.text();
+    const title = extractHtmlTitle(html);
+    return title || fallbackTitle;
+  } catch {
+    return fallbackTitle;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function extractHtmlTitle(html: string): string | null {
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch?.[1]
+    ?.replace(/<[^>]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return title || null;
+}
+
+function deriveUrlTitle(url: URL): string {
+  const lastPathSegment = decodeURIComponent(url.pathname.split('/').filter(Boolean).at(-1) ?? '');
+  return lastPathSegment || url.hostname || url.href;
+}
+
+function showMainWindowFromSecondInstance(): void {
+  if (!app.isReady()) {
+    void app.whenReady().then(showMainWindowFromSecondInstance).catch((error) => {
+      console.warn('Failed to show existing window after second instance:', error);
+    });
+    return;
+  }
+
+  showMainWindowFromTray();
+}
+
+function handleSecondInstance(): void {
+  showMainWindowFromSecondInstance();
+}
+
+function startPrimaryApplication(): void {
+  settingsStore = new AppSettingsStore(join(app.getPath('userData'), 'settings.json'));
+  registerIpcHandlers();
+  ensureAppTray();
+  void settingsStore
+    .getSettings()
+    .then((settings) => {
+      void registerToggleShortcut(settings.hotkey).catch((error) => {
+        console.warn('Failed to register global shortcut:', error);
+      });
+      mainWindow = ensureMainWindowForLayoutMode(settings.layout.mode);
+      applyMainWindowLayoutMode(mainWindow, settings.layout.mode, { docked: simpleModeDocked });
+    })
+    .catch((error) => {
+      console.warn('Failed to load settings before creating window:', error);
+      mainWindow = ensureMainWindowForLayoutMode();
+    });
+
+  app.on('activate', handleAppActivate);
+}
+
+function handleAppActivate(): void {
+  if (BrowserWindow.getAllWindows().length !== 0) {
+    return;
+  }
+
+  void settingsStore
+    .getSettings()
+    .then((settings) => {
+      mainWindow = ensureMainWindowForLayoutMode(settings.layout.mode);
+      applyMainWindowLayoutMode(mainWindow, settings.layout.mode, { docked: simpleModeDocked });
+    })
+    .catch((error) => {
+      console.warn('Failed to load settings before activating window:', error);
+      mainWindow = ensureMainWindowForLayoutMode();
+    });
+}
+
+function handleAppWillQuit(): void {
+  globalShortcut.unregisterAll();
+  destroyAppTray();
+}
+
+function handleWindowAllClosed(): void {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', handleSecondInstance);
+  app.whenReady().then(startPrimaryApplication);
+  app.on('will-quit', handleAppWillQuit);
+  app.on('window-all-closed', handleWindowAllClosed);
+}

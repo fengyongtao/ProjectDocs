@@ -1,0 +1,51 @@
+import { readFile } from 'node:fs/promises';
+import { describe, expect, test } from 'vitest';
+
+describe('image preview policy', () => {
+  test('provides zoom controls for image previews', async () => {
+    const rendererSource = await readFile('src/renderer/src/main.tsx', 'utf-8');
+    const preloadSource = await readFile('src/preload/index.ts', 'utf-8');
+    const styles = await readFile('src/renderer/src/styles.css', 'utf-8');
+
+    expect(rendererSource).toContain('function ImagePreview');
+    expect(rendererSource).toContain('imageZoomScale');
+    expect(rendererSource).toContain('isImageFitToView');
+    expect(rendererSource).toContain('imagePreviewCanvasRef');
+    expect(rendererSource).toContain('pendingImageWheelDeltaRef');
+    expect(rendererSource).toContain('imageWheelFrameRef');
+    expect(rendererSource).toContain("window.addEventListener('wheel', handleImageWheel");
+    expect(rendererSource).toContain('capture: true');
+    expect(rendererSource).toContain('passive: false');
+    expect(rendererSource).toContain('event.stopPropagation()');
+    expect(rendererSource).toContain('requestAnimationFrame');
+    expect(rendererSource).not.toContain('onWheel={handleImageWheel}');
+    expect(rendererSource).toContain('imagePreviewFrameStyle');
+    expect(rendererSource).toContain('isOriginalImageSize');
+    expect(rendererSource).toContain('role="status"');
+    expect(rendererSource).toContain('aria-live="polite"');
+    expect(rendererSource).toContain('aria-atomic="true"');
+    expect(rendererSource).toContain('aria-pressed={isImageFitToView}');
+    expect(rendererSource).toContain('aria-pressed={isOriginalImageSize}');
+    expect(rendererSource).toContain("transformOrigin: 'top left'");
+    expect(rendererSource).toContain('transform: `scale(${imageZoomScale})`');
+    expect(rendererSource).not.toContain('imageNaturalSize.width * imageZoomScale');
+    expect(rendererSource).not.toContain('imageNaturalSize.height * imageZoomScale');
+    expect(rendererSource).toContain('event.ctrlKey');
+    expect(rendererSource).toContain('ZoomIn');
+    expect(rendererSource).toContain('ZoomOut');
+    expect(rendererSource).toContain('适配窗口');
+    expect(rendererSource).toContain('原始大小');
+    expect(rendererSource).toContain("case 'image'");
+    expect(rendererSource).toContain('<ImagePreview preview={preview} />');
+    expect(styles).toContain('.image-preview-shell');
+    expect(styles).toContain('.image-preview-toolbar');
+    expect(styles).toContain('.image-preview-toolbar button.active');
+    expect(styles).toContain('.image-preview-canvas');
+    expect(styles).toContain('overscroll-behavior: contain');
+    expect(styles).toContain('.image-preview-frame');
+    expect(styles).toContain('will-change: transform');
+    expect(styles).toContain('.image-preview.manual');
+    expect(preloadSource).toContain('webFrame.setZoomFactor(1)');
+    expect(preloadSource).toContain('webFrame.setVisualZoomLevelLimits(1, 1)');
+  });
+});

@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ProjectDocs 待办与提醒交互原型</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <svg class="svg-sprite" aria-hidden="true">
+      <symbol id="i-tree" viewBox="0 0 24 24"><path d="M10 3H5a2 2 0 0 0-2 2v4m7-6h4a2 2 0 0 1 2 2v4m-6-6v18m-7-8h14m-14 0v4a2 2 0 0 0 2 2h5m7-6v4a2 2 0 0 1-2 2h-5" /></symbol>
+      <symbol id="i-todo" viewBox="0 0 24 24"><rect x="3" y="5" width="6" height="6" rx="1" /><path d="m5 8 1.2 1.2L8 7M13 8h8M3 17h6M13 17h8" /></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16h16V8Z" /><path d="M14 2v6h6M8 13h8M8 17h6" /></symbol>
+      <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5" /><circle cx="6" cy="12" r="2.5" /><circle cx="18" cy="19" r="2.5" /><path d="m8.2 10.8 7.5-4.3M8.2 13.2l7.5 4.3" /></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1A1.7 1.7 0 0 0 9 4.6 1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></symbol>
+      <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6" /></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+      <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7v6M12 17h.01" /></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" /></symbol>
+      <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6M9 12h10" /></symbol>
+    </svg>
+
+    <div class="prototype-lab">
+      <header class="scenario-bar" aria-label="原型场景控制">
+        <div class="scenario-brand">
+          <span class="prototype-dot"></span>
+          <div><strong>原型场景控制</strong><small>不属于正式产品界面</small></div>
+        </div>
+        <div class="mode-control" role="group" aria-label="布局模式">
+          <button class="scenario-button mode-button active" type="button" data-testid="mode-default" aria-pressed="true">默认模式</button>
+          <button class="scenario-button mode-button" type="button" data-testid="mode-simple" aria-pressed="false">简易模式</button>
+        </div>
+        <div class="scenario-actions" role="group" aria-label="入口与异常场景">
+          <button class="scenario-button" type="button" data-testid="scenario-global"><kbd>Alt</kbd>＋右键</button>
+          <button class="scenario-button" type="button" data-testid="scenario-shell">目录／文件右键</button>
+          <button class="scenario-button" type="button" data-testid="scenario-repeat">重复触发</button>
+          <button class="scenario-button" type="button" data-testid="scenario-project-switch">切换项目</button>
+          <button class="scenario-button" type="button" data-testid="scenario-reminder">提醒到期</button>
+          <button class="scenario-button" type="button" data-testid="scenario-failure">保存失败</button>
+        </div>
+        <div class="scenario-hint"><span class="status-dot ok"></span>交互模拟已就绪</div>
+      </header>
+
+      <main class="prototype-stage">
+        <section class="default-mode" data-testid="default-mode" aria-label="ProjectDocs 默认模式">
+          <div class="workbench">
+            <aside class="left-rail" aria-label="主导航">
+              <div class="rail-stack">
+                <button class="rail-button active-muted" type="button" title="目录" aria-label="目录"><svg><use href="#i-tree" /></svg></button>
+                <button class="rail-button" type="button" title="项目列表" aria-label="项目列表"><svg><use href="#i-folder" /></svg></button>
+                <button class="rail-button" type="button" title="分享当前项目" aria-label="分享当前项目"><svg><use href="#i-share" /></svg></button>
+              </div>
+              <button class="rail-button rail-bottom" type="button" title="设置" aria-label="设置"><svg><use href="#i-settings" /></svg></button>
+            </aside>
+
+            <aside class="project-sidebar">
+              <div class="sidebar-header"><strong data-project-name>NX-8500 核心动力系统</strong><button class="icon-button" type="button" aria-label="收起目录"><svg><use href="#i-panel" /></svg></button></div>
+              <div class="tree-search"><svg><use href="#i-search" /></svg><input aria-label="搜索目录或文档" placeholder="搜索目录或文档..." /></div>
+              <nav class="tree-list" aria-label="项目文件树">
+                <button class="tree-row folder-row" type="button" data-project-entity data-entity-key="primary-folder"><svg class="chevron down"><use href="#i-chevron" /></svg><svg><use href="#i-folder" /></svg><strong data-entity-label>设计规范</strong></button>
+                <button class="tree-row document-row selected" type="button" data-project-entity data-entity-key="primary-document"><span></span><svg><use href="#i-file" /></svg><span data-entity-label>系统架构图_v2.pdf</span></button>
+                <button class="tree-row document-row" type="button" data-project-entity data-entity-key="secondary-document"><span></span><svg><use href="#i-file" /></svg><span data-entity-label>材料力学分析报告.docx</span></button>
+                <button class="tree-row folder-row" type="button" data-project-entity data-entity-key="secondary-folder"><svg class="chevron"><use href="#i-chevron" /></svg><svg><use href="#i-folder" /></svg><strong data-entity-label>三维模型</strong></button>
+                <button class="tree-row folder-row" type="button" data-project-entity data-entity-key="tertiary-folder"><svg class="chevron"><use href="#i-chevron" /></svg><svg><use href="#i-folder" /></svg><strong data-entity-label>测试数据</strong></button>
+              </nav>
+            </aside>
+
+            <div class="sidebar-resizer" role="separator" aria-label="调整目录栏宽度"></div>
+
+            <section class="document-area">
+              <div class="content-header">
+                <div><h1 data-current-document>系统架构图_v2.pdf</h1><p data-current-path>/NX-8500 核心动力系统/设计规范</p></div>
+                <div class="content-search"><svg><use href="#i-search" /></svg><input aria-label="搜索项目文档" placeholder="搜索文档、标签、备注、路径..." /></div>
+              </div>
+              <div class="document-tabs"><button class="document-tab active" type="button">系统架构图_v2.pdf <span>×</span></button><button class="document-tab" type="button">材料力学分析报告.docx <span>×</span></button></div>
+              <div class="document-preview">
+                <div class="document-sheet">
+                  <div class="sheet-kicker">SYSTEM ARCHITECTURE · REV 2</div>
+                  <h2 data-project-name>NX-8500 核心动力系统</h2>
+                  <p>系统架构设计说明</p>
+                  <div class="diagram-grid"><span>控制层</span><span>服务层</span><span>数据层</span></div>
+                  <div class="sheet-lines"></div>
+                </div>
+              </div>
+            </section>
+
+            <aside class="right-rail" aria-label="辅助导航">
+              <button class="rail-button active-muted" type="button" data-action="show-information" aria-label="文档详情"><svg><use href="#i-file" /></svg></button>
+              <button class="rail-button" type="button" aria-label="最近打开"><svg><use href="#i-clock" /></svg></button>
+              <button class="rail-button todo-bell" type="button" data-testid="normal-todo-bell" aria-label="打开当前项目待办" aria-controls="panel-todos" aria-expanded="false" aria-pressed="false"><svg><use href="#i-bell" /></svg><span class="rail-badge" id="normal-open-count" aria-hidden="true">4</span></button>
+            </aside>
+
+            <aside class="right-panel" data-testid="right-panel" aria-label="右侧信息与待办面板">
+              <section class="information-panel" id="panel-information" data-testid="panel-information">
+                <div class="panel-title-row"><strong>信息栏</strong><button class="icon-button" type="button" aria-label="收起信息栏"><svg><use href="#i-panel" /></svg></button></div>
+                <section><h3>最近打开</h3><button class="recent-item" type="button"><strong>2024 年三季度研发计划</strong><small>10 分钟前</small></button><button class="recent-item" type="button"><strong>供应链评估表_正式版</strong><small>2 小时前</small></button></section>
+                <section><h3>当前目录</h3><dl><div><dt>项目</dt><dd data-project-name>NX-8500 核心动力系统</dd></div><div><dt>文档</dt><dd>12</dd></div></dl></section>
+              </section>
+              <section class="todo-panel" id="panel-todos" data-testid="panel-todos" hidden>
+                <div class="todo-drawer-header"><div><strong>待办</strong><span class="count-badge" id="panel-open-count">4</span></div><div class="header-actions"><button class="primary-button compact" type="button" data-action="new-todo"><svg><use href="#i-plus" /></svg>新建</button><button class="icon-button" type="button" data-action="show-information" aria-label="返回信息栏"><svg><use href="#i-close" /></svg></button></div></div>
+                <div class="panel-project-caption"><span>仅显示</span><strong data-project-name>NX-8500 核心动力系统</strong></div>
+                <div class="filter-switch" role="group" aria-label="待办筛选"><button class="filter-button active" type="button" data-testid="filter-open" aria-pressed="true">待办</button><button class="filter-button" type="button" data-testid="filter-completed" aria-pressed="false">已完成</button></div>
+                <div class="task-list" id="default-task-list" aria-live="polite"></div>
+                <div class="drawer-footer"><span><i class="status-dot ok"></i>后台提醒正常</span><button type="button" data-action="integration-info">集成状态</button></div>
+              </section>
+            </aside>
+          </div>
+        </section>
+
+        <section class="simple-mode" data-testid="simple-mode" aria-label="ProjectDocs 简易模式" hidden>
+          <div class="simple-window">
+            <header class="simple-header"><strong data-project-name title="NX-8500 核心动力系统">NX-8500 核心动力系统</strong><div><button class="rail-button" type="button" aria-label="贴边隐藏"><svg class="rotate-180"><use href="#i-chevron" /></svg></button><button class="rail-button" type="button" aria-label="项目列表"><svg><use href="#i-folder" /></svg></button><button class="rail-button" type="button" aria-label="分享当前项目"><svg><use href="#i-share" /></svg></button><button class="rail-button todo-bell" type="button" data-testid="simple-todo-bell" aria-label="打开当前项目待办" aria-controls="simple-todos" aria-expanded="false" aria-pressed="false"><svg><use href="#i-bell" /></svg><span class="rail-badge" id="simple-bell-count" aria-hidden="true">4</span></button><button class="rail-button" type="button" aria-label="设置"><svg><use href="#i-settings" /></svg></button></div></header>
+            <main class="simple-panel">
+              <section class="simple-documents" id="simple-documents">
+                <div class="simple-search"><svg><use href="#i-search" /></svg><input aria-label="简易模式搜索" placeholder="搜索目录或文档..." /></div>
+                <nav class="tree-list simple-tree" aria-label="简易模式文件树">
+                  <button class="tree-row folder-row" type="button" data-project-entity data-entity-key="primary-folder"><svg class="chevron down"><use href="#i-chevron" /></svg><svg><use href="#i-folder" /></svg><strong data-entity-label>设计规范</strong></button>
+                  <button class="tree-row document-row selected" type="button" data-project-entity data-entity-key="primary-document"><span></span><svg><use href="#i-file" /></svg><span data-entity-label>系统架构图_v2.pdf</span></button>
+                  <button class="tree-row document-row" type="button" data-project-entity data-entity-key="secondary-document"><span></span><svg><use href="#i-file" /></svg><span data-entity-label>材料力学分析报告.docx</span></button>
+                  <button class="tree-row folder-row" type="button" data-project-entity data-entity-key="secondary-folder"><svg class="chevron"><use href="#i-chevron" /></svg><svg><use href="#i-folder" /></svg><strong data-entity-label>三维模型</strong></button>
+                </nav>
+              </section>
+              <section class="simple-todos" id="simple-todos" hidden>
+                <div class="simple-todo-nav"><button class="back-button" type="button" data-testid="return-to-documents"><svg><use href="#i-arrow-left" /></svg>返回文档</button><span>当前项目待办</span></div>
+                <div class="simple-todo-header"><div><strong>待办事项</strong><span class="count-badge" id="simple-open-count">4</span></div><button class="primary-button compact" type="button" data-testid="simple-add-todo" data-action="new-todo"><svg><use href="#i-plus" /></svg>新增</button></div>
+                <div class="panel-project-caption"><span>仅显示</span><strong data-project-name>NX-8500 核心动力系统</strong></div>
+                <div class="filter-switch simple-filter" role="group" aria-label="简易模式待办筛选"><button class="filter-button active" type="button" data-filter="open" aria-pressed="true">待办</button><button class="filter-button" type="button" data-filter="completed" aria-pressed="false">已完成</button></div>
+                <div class="task-list compact-list" id="simple-task-list" aria-live="polite"></div>
+              </section>
+            </main>
+          </div>
+          <div class="simple-note"><svg><use href="#i-alert" /></svg><span>简易模式使用单窗口视图切换，不在 420px 窄窗口中打开侧边抽屉。</span></div>
+        </section>
+      </main>
+
+      <div class="project-context-menu" data-testid="project-context-menu" role="menu" aria-label="项目文件操作" hidden>
+        <div class="context-menu-target"><span class="source-icon"><svg><use href="#i-file" /></svg></span><div><strong id="context-target-name"></strong><small id="context-target-path"></small></div></div>
+        <div class="context-menu-separator"></div>
+        <button class="context-menu-item" type="button" role="menuitem" data-context-demo="打开"><svg><use href="#i-file" /></svg><span><strong>打开</strong></span></button>
+        <button class="context-menu-item" type="button" role="menuitem" data-context-demo="在资源管理器中显示"><svg><use href="#i-folder" /></svg><span><strong>在资源管理器中显示</strong></span></button>
+        <div class="context-menu-separator"></div>
+        <button class="context-menu-item" type="button" role="menuitem" data-testid="context-add-todo"><svg><use href="#i-bell" /></svg><span><strong>添加待办</strong><small>关联当前文件或文件夹</small></span></button>
+        <div class="context-menu-separator"></div>
+        <button class="context-menu-item" type="button" role="menuitem" data-context-demo="重命名"><svg><use href="#i-more" /></svg><span><strong>重命名</strong></span></button>
+      </div>
+
+      <section class="quick-add" data-testid="quick-add" role="dialog" aria-modal="false" aria-labelledby="quick-add-title" hidden>
+        <header class="quick-add-header"><div><span class="quick-mark"><svg><use href="#i-plus" /></svg></span><div><h2 id="quick-add-title">添加待办</h2><p id="quick-entry-label">全局快捷添加</p></div></div><button class="icon-button" type="button" data-action="close-quick-add" aria-label="关闭快捷新增"><svg><use href="#i-close" /></svg></button></header>
+        <div class="draft-notice" id="draft-notice" role="status" hidden></div>
+        <div class="source-card" id="source-card" data-testid="project-attachment" hidden><span class="source-icon"><svg><use href="#i-file" /></svg></span><div><small class="source-eyebrow">附件 · 项目内引用</small><strong id="source-name"></strong><small id="source-path"></small></div><button class="icon-button" type="button" data-action="remove-attachment" aria-label="移除附件"><svg><use href="#i-close" /></svg></button></div>
+        <form id="quick-add-form" novalidate>
+          <div class="current-project-card" data-testid="current-project"><span>归属项目</span><strong id="quick-project-name">NX-8500 核心动力系统</strong><small>待办将跟随此项目保存，编辑期间不会随项目切换改变</small></div>
+          <label class="field"><span>要做什么？ <b>*</b></span><input type="text" maxlength="120" autocomplete="off" data-testid="todo-title" placeholder="例如：明天下午确认结构评审意见" /><small class="field-error" id="title-error"></small></label>
+          <fieldset class="reminder-field"><legend>提醒</legend><div class="reminder-chips" id="reminder-chips"><button type="button" data-reminder="none" class="chip active">不提醒</button><button type="button" data-reminder="15m" class="chip">15 分钟后</button><button type="button" data-reminder="1h" class="chip">1 小时后</button><button type="button" data-reminder="today18" class="chip">今天 18:00</button><button type="button" data-reminder="tomorrow9" class="chip">明天 09:00</button><button type="button" data-reminder="custom" class="chip">自定义</button></div><div class="custom-time" id="custom-time" hidden><input type="datetime-local" data-testid="reminder-custom" aria-label="自定义提醒时间" /><small class="field-error" id="reminder-error"></small></div></fieldset>
+          <div class="general-error" id="general-error" role="alert" hidden><svg><use href="#i-alert" /></svg><div><strong>保存失败，内容已保留</strong><span>请重试，或先复制待办内容。</span></div></div>
+          <div class="error-actions" id="error-actions" hidden><button class="ghost-button compact" type="button" data-action="copy-draft"><svg><use href="#i-copy" /></svg>复制内容</button><button class="ghost-button compact" type="button" data-action="retry-save">重试</button></div>
+          <footer class="quick-add-footer"><div><kbd>Enter</kbd> 保存 · <kbd>Esc</kbd> 关闭</div><div><button class="ghost-button" type="button" data-action="close-quick-add">取消</button><button class="primary-button" type="submit" data-testid="submit-todo" disabled><svg><use href="#i-plus" /></svg><span>添加待办</span></button></div></footer>
+        </form>
+      </section>
+
+      <button class="windows-notification" id="windows-notification" type="button" hidden>
+        <span class="notification-app">PD</span><span class="notification-copy"><small>ProjectDocs · 提醒</small><strong>确认材料力学报告关键指标</strong><span>点击查看待办详情</span></span><span class="notification-time">现在</span>
+      </button>
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    </div>
+
+    <script type="module" src="./prototype-app.mjs"></script>
+  </body>
+</html>
