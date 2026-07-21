@@ -1,5 +1,23 @@
 # ProjectDocs Todo Prototype Design System
 
+## Project content agent extension
+
+The current design task adds an intelligent Q&A surface whose context is managed directly from the existing ProjectDocs directory tree. These rules extend the ProjectDocs visual system below and take precedence where the earlier todo-specific product context is unrelated.
+
+- Add a `Bot` entry to the existing right rail. The intelligent Q&A panel reuses the same mutually exclusive right-side panel region as information; it never adds another parallel drawer.
+- The panel is a practical engineering evidence surface, not a consumer chat application. Keep rows compact, source paths visible, and avoid oversized chat bubbles or decorative assistant avatars.
+- Do not add a separate `项目 / 目录 / 文件` scope switch. Left-click keeps its existing preview/navigation meaning and never silently changes the Q&A context.
+- With no explicit context entries, the whole current project is used. Right-clicking a directory or file in the left tree opens the existing-style context menu with `添加到上下文`; directories include all descendants.
+- Multiple directories and files may be added. The Q&A panel shows compact removable context chips, deduplicates effective documents, and provides `恢复整个项目`. A blank tree-area context menu may also expose `使用整个项目作为上下文`.
+- The context summary shows registered documents, readable local text, online documents, included sources, and omitted/degraded sources for the effective context.
+- Source states are explicit text badges: `等待读取`, `正在加载`, `正文已提取`, `需要重新登录`, `网站不允许读取`, `仅使用元数据`.
+- Before a question is sent, show a muted privacy line explaining that selected local and online content will be sent to the configured model provider.
+- Online-domain authorization is a focused modal using the existing dialog language. It names the domain, explains persisted-login reuse, and offers `暂不读取` and `允许本次读取`; the prototype never reads real content.
+- Provider settings support `OpenAI`, `DeepSeek`, `Kimi`, and `自定义`. Provider selection uses cards or compact tabs; endpoint and model remain editable. API keys are masked and never echoed.
+- Assistant answers use a neutral white/soft-surface block with Markdown-like hierarchy. User questions use the accent-soft surface. Every answer has a collapsible `本次来源` section.
+- Normal panel width is 360–400px. Simple mode replaces the tree area with the same Q&A flow instead of rendering a right panel.
+- Prototype-only scenario controls may simulate public-page success, persisted-login success, login expiry, timeout/metadata fallback, five-online-source limit, truncation, authorization refusal, and model failure. Keep these controls visually separate from the product frame.
+
 ## Product context
 
 ProjectDocs is a Windows desktop engineering-document workbench. The todo feature adds low-interruption capture and follow-up without turning the product into a consumer task-management application.
