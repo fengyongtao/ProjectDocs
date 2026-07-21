@@ -5,6 +5,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   ArrowLeft,
+  Bot,
   ChevronRight,
   Clock,
   FileText,
@@ -26,6 +27,10 @@ import {
   ZoomOut
 } from 'lucide-react';
 import type {
+  AgentAnswer,
+  AgentChatMessage,
+  AgentScope,
+  AgentSettings,
   AppLayoutSettings,
   AppLayoutMode,
   DocumentItem,
@@ -41,6 +46,7 @@ import type {
 } from '../../shared/types';
 import type { DocumentPreview } from '../../shared/types';
 import { createProjectDocsClient } from './projectDocsClient';
+import { AgentPanel } from './AgentPanel';
 import { documentDisplayName, documentStorageDisplayLabel } from './documentDisplay';
 import {
   filterDirectoryTreeForSearch,
@@ -181,6 +187,15 @@ function App(): JSX.Element {
   const [settingsLayoutModeDraft, setSettingsLayoutModeDraft] = useState<AppLayoutMode>(DEFAULT_LAYOUT_SETTINGS.mode);
   const [settingsDialogError, setSettingsDialogError] = useState<string | null>(null);
   const [isSettingsDialogSubmitting, setIsSettingsDialogSubmitting] = useState<boolean>(false);
+  const [agentSettings, setAgentSettings] = useState<AgentSettings>({
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4.1-mini',
+    apiKeyConfigured: false
+  });
+  const [agentBaseUrlDraft, setAgentBaseUrlDraft] = useState<string>('https://api.openai.com/v1');
+  const [agentModelDraft, setAgentModelDraft] = useState<string>('gpt-4.1-mini');
+  const [agentApiKeyDraft, setAgentApiKeyDraft] = useState<string>('');
+  const [isAgentPanelOpen, setIsAgentPanelOpen] = useState<boolean>(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(DEFAULT_LAYOUT_SETTINGS.sidebarWidth);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(DEFAULT_LAYOUT_SETTINGS.sidebarOpen);
   const [documentDetailsOpen, setDocumentDetailsOpen] = useState<boolean>(
@@ -375,7 +390,9 @@ function App(): JSX.Element {
     setIsLoading(true);
     try {
       const nextSettings = await projectDocs.getSettings();
+      const nextAgentSettings = await projectDocs.getAgentSettings();
       applySettings(nextSettings);
+      applyAgentSettings(nextAgentSettings);
       setSettingsShortcutDraft(nextSettings.hotkey.toggleWindowShortcut);
 
       if (nextSettings.workspacePath) {
@@ -445,6 +462,9 @@ function App(): JSX.Element {
     await ensureSimpleModeExpanded();
     setSettingsShortcutDraft(settings.hotkey.toggleWindowShortcut);
     setSettingsLayoutModeDraft(settings.layout.mode);
+    setAgentBaseUrlDraft(agentSettings.baseUrl);
+    setAgentModelDraft(agentSettings.model);
+    setAgentApiKeyDraft('');
     setSettingsDialogError(null);
     setIsSettingsDialogOpen(true);
   }
@@ -457,6 +477,9 @@ function App(): JSX.Element {
     setSettingsDialogError(null);
     setSettingsShortcutDraft(settings.hotkey.toggleWindowShortcut);
     setSettingsLayoutModeDraft(settings.layout.mode);
+    setAgentBaseUrlDraft(agentSettings.baseUrl);
+    setAgentModelDraft(agentSettings.model);
+    setAgentApiKeyDraft('');
   }
 
   async function chooseWorkspaceFromSettings(): Promise<void> {
@@ -491,7 +514,13 @@ function App(): JSX.Element {
           mode: settingsLayoutModeDraft
         })
       );
+      const nextAgentSettings = await projectDocs.updateAgentSettings({
+        baseUrl: agentBaseUrlDraft,
+        model: agentModelDraft,
+        apiKey: agentApiKeyDraft || undefined
+      });
       applySettings(nextSettings);
+      applyAgentSettings(nextAgentSettings);
       setSettingsShortcutDraft(nextSettings.hotkey.toggleWindowShortcut);
       setSettingsLayoutModeDraft(nextSettings.layout.mode);
       setErrorMessage(null);
@@ -501,6 +530,29 @@ function App(): JSX.Element {
     } finally {
       setIsSettingsDialogSubmitting(false);
     }
+  }
+
+  function applyAgentSettings(nextSettings: AgentSettings): void {
+    setAgentSettings(nextSettings);
+    setAgentBaseUrlDraft(nextSettings.baseUrl);
+    setAgentModelDraft(nextSettings.model);
+    setAgentApiKeyDraft('');
+  }
+
+  async function askAgent(
+    scope: AgentScope,
+    question: string,
+    history: AgentChatMessage[]
+  ): Promise<AgentAnswer> {
+    if (!activeProject) {
+      throw new Error('请先打开一个项目');
+    }
+    return projectDocs.askAgent({
+      projectId: activeProject.project.id,
+      scope,
+      question,
+      history
+    });
   }
 
   async function persistSidebarWidth(width: number): Promise<void> {
@@ -1409,11 +1461,12 @@ function App(): JSX.Element {
       [
         'workbench',
         sidebarOpen ? null : 'sidebar-collapsed',
-        inspectorOpen ? null : 'inspector-collapsed'
+        inspectorOpen ? null : 'inspector-collapsed',
+        isAgentPanelOpen ? 'agent-open' : null
       ]
         .filter(Boolean)
         .join(' '),
-    [inspectorOpen, sidebarOpen]
+    [inspectorOpen, isAgentPanelOpen, sidebarOpen]
   );
   const activeProjectListReturnProjectId = activeProject
     ? resolveProjectListReturnProjectId(projects, projectListReturnProjectId ?? activeProject.project.id)
@@ -1442,6 +1495,10 @@ function App(): JSX.Element {
         settings={settings}
         shortcutDraft={settingsShortcutDraft}
         layoutModeDraft={settingsLayoutModeDraft}
+        agentSettings={agentSettings}
+        agentBaseUrlDraft={agentBaseUrlDraft}
+        agentModelDraft={agentModelDraft}
+        agentApiKeyDraft={agentApiKeyDraft}
         errorMessage={settingsDialogError}
         isSubmitting={isSettingsDialogSubmitting}
         onShortcutChange={(value) => {
@@ -1452,6 +1509,9 @@ function App(): JSX.Element {
           setSettingsLayoutModeDraft(value);
           setSettingsDialogError(null);
         }}
+        onAgentBaseUrlChange={setAgentBaseUrlDraft}
+        onAgentModelChange={setAgentModelDraft}
+        onAgentApiKeyChange={setAgentApiKeyDraft}
         onShortcutCaptureError={setSettingsDialogError}
         onChooseWorkspace={chooseWorkspaceFromSettings}
         onSubmit={submitSettingsDialog}
@@ -1961,7 +2021,27 @@ function App(): JSX.Element {
             </div>
           </aside>
         )}
+        {isAgentPanelOpen && (
+          <AgentPanel
+            selectedDirectory={selectedDirectory}
+            selectedDocument={selectedDocument}
+            isConfigured={agentSettings.apiKeyConfigured}
+            onClose={() => setIsAgentPanelOpen(false)}
+            onOpenSettings={openSettingsDialog}
+            onAsk={askAgent}
+          />
+        )}
         <aside className="right-rail" aria-label="右侧面板">
+          <button
+            className={isAgentPanelOpen ? 'rail-button active' : 'rail-button'}
+            type="button"
+            title={isAgentPanelOpen ? '关闭智能问答' : '打开智能问答'}
+            aria-label={isAgentPanelOpen ? '关闭智能问答' : '打开智能问答'}
+            aria-pressed={isAgentPanelOpen}
+            onClick={() => setIsAgentPanelOpen((open) => !open)}
+          >
+            <Bot size={18} />
+          </button>
           <button
             className={selectedDocument && documentDetailsOpen ? 'rail-button active' : 'rail-button'}
             type="button"
@@ -2355,10 +2435,17 @@ function SettingsDialog(props: {
   settings: WorkspaceSettings;
   shortcutDraft: string;
   layoutModeDraft: AppLayoutMode;
+  agentSettings: AgentSettings;
+  agentBaseUrlDraft: string;
+  agentModelDraft: string;
+  agentApiKeyDraft: string;
   errorMessage: string | null;
   isSubmitting: boolean;
   onShortcutChange: (value: string) => void;
   onLayoutModeChange: (value: AppLayoutMode) => void;
+  onAgentBaseUrlChange: (value: string) => void;
+  onAgentModelChange: (value: string) => void;
+  onAgentApiKeyChange: (value: string) => void;
   onShortcutCaptureError: (message: string | null) => void;
   onChooseWorkspace: () => Promise<void>;
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => Promise<void>;
@@ -2498,6 +2585,42 @@ function SettingsDialog(props: {
               简易模式
             </button>
           </div>
+        </section>
+
+        <section className="settings-section">
+          <div className="settings-section-title">智能问答 API</div>
+          <div className="settings-section-description">
+            支持 OpenAI-compatible 的 Chat Completions 接口。API 密钥由系统加密保存，不会暴露给页面。
+          </div>
+          <label className="dialog-field">
+            <span>API 地址</span>
+            <input
+              value={props.agentBaseUrlDraft}
+              disabled={props.isSubmitting}
+              placeholder="https://api.openai.com/v1"
+              onChange={(event) => props.onAgentBaseUrlChange(event.target.value)}
+            />
+          </label>
+          <label className="dialog-field">
+            <span>模型</span>
+            <input
+              value={props.agentModelDraft}
+              disabled={props.isSubmitting}
+              placeholder="gpt-4.1-mini"
+              onChange={(event) => props.onAgentModelChange(event.target.value)}
+            />
+          </label>
+          <label className="dialog-field">
+            <span>API 密钥</span>
+            <input
+              type="password"
+              value={props.agentApiKeyDraft}
+              disabled={props.isSubmitting}
+              placeholder={props.agentSettings.apiKeyConfigured ? '已配置；留空表示保持不变' : '输入 API 密钥'}
+              autoComplete="off"
+              onChange={(event) => props.onAgentApiKeyChange(event.target.value)}
+            />
+          </label>
         </section>
 
         {props.errorMessage && <div className="dialog-error" id="settings-dialog-error" role="alert">{props.errorMessage}</div>}

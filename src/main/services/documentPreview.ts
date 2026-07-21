@@ -37,14 +37,14 @@ export async function createDocumentPreview(details: ProjectDetails, document: D
 
   const absolutePath = getDocumentAbsolutePath(details, document);
   const extension = extname(document.projectRelativePath).toLocaleLowerCase();
-  const textMimeType = TEXT_MIME_TYPES.get(extension);
-  if (textMimeType) {
+  const textContent = await readDocumentTextContent(details, document);
+  if (textContent) {
     return {
       documentId: document.id,
       title: document.title,
-      kind: textMimeType === 'text/markdown' ? 'markdown' : 'text',
-      mimeType: textMimeType,
-      content: await readFile(absolutePath, 'utf-8'),
+      kind: textContent.mimeType === 'text/markdown' ? 'markdown' : 'text',
+      mimeType: textContent.mimeType,
+      content: textContent.content,
       externalPath: absolutePath
     };
   }
@@ -78,6 +78,24 @@ export async function createDocumentPreview(details: ProjectDetails, document: D
     kind: 'unsupported',
     externalPath: absolutePath,
     reason: 'This file type needs to be opened with the system default application.'
+  };
+}
+
+export async function readDocumentTextContent(
+  details: ProjectDetails,
+  document: DocumentItem
+): Promise<{ mimeType: string; content: string } | null> {
+  if (document.kind === 'online') {
+    return null;
+  }
+  const extension = extname(document.projectRelativePath).toLocaleLowerCase();
+  const mimeType = TEXT_MIME_TYPES.get(extension);
+  if (!mimeType) {
+    return null;
+  }
+  return {
+    mimeType,
+    content: await readFile(getDocumentAbsolutePath(details, document), 'utf-8')
   };
 }
 

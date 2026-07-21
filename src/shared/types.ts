@@ -22,6 +22,52 @@ export type DocumentPreviewKind =
 export type DirectoryKind = 'local' | 'remote';
 export type AppLayoutMode = 'normal' | 'simple';
 export type SimpleModeDockAction = 'expand' | 'openProjectList' | 'openSettings';
+export type AgentScopeType = 'project' | 'directory' | 'document';
+
+export interface AgentSettings {
+  baseUrl: string;
+  model: string;
+  apiKeyConfigured: boolean;
+}
+
+export interface UpdateAgentSettingsInput {
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}
+
+export interface AgentScope {
+  type: AgentScopeType;
+  directoryId?: string;
+  documentId?: string;
+}
+
+export interface AgentChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AskAgentInput {
+  projectId: string;
+  scope: AgentScope;
+  question: string;
+  history: AgentChatMessage[];
+}
+
+export interface AgentSource {
+  documentId: string;
+  title: string;
+  projectRelativePath: string;
+  contentIncluded: boolean;
+  reason?: string;
+}
+
+export interface AgentAnswer {
+  content: string;
+  sources: AgentSource[];
+  truncated: boolean;
+}
 
 export interface WorkspaceSettings {
   workspacePath: string | null;
@@ -198,6 +244,9 @@ export interface ProjectDocsApi {
   chooseWorkspace: () => Promise<WorkspaceSettings>;
   updateLayout: (settings: AppLayoutSettings) => Promise<WorkspaceSettings>;
   updateHotkey: (settings: HotkeySettings) => Promise<WorkspaceSettings>;
+  getAgentSettings: () => Promise<AgentSettings>;
+  updateAgentSettings: (input: UpdateAgentSettingsInput) => Promise<AgentSettings>;
+  askAgent: (input: AskAgentInput) => Promise<AgentAnswer>;
   listProjects: (workspacePath: string) => Promise<ProjectInfo[]>;
   createProject: (workspacePath: string, name: string) => Promise<ProjectInfo>;
   openProject: (projectId: string) => Promise<ProjectDetails>;

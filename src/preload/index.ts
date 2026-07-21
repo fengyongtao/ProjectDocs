@@ -4,6 +4,7 @@ import type {
   AddLocalDocumentInput,
   AddOnlineDocumentInput,
   AddRemoteDirectoryInput,
+  AskAgentInput,
   CreateDirectoryInput,
   OnlineDocumentAuthEvent,
   ProjectDocsApi,
@@ -12,7 +13,8 @@ import type {
   MoveDocumentInput,
   SimpleModeDockAction,
   SimpleModeDockMoveDelta,
-  SimpleModeDockSnapshot
+  SimpleModeDockSnapshot,
+  UpdateAgentSettingsInput
 } from '../shared/types';
 
 webFrame.setZoomFactor(1);
@@ -23,6 +25,9 @@ const api: ProjectDocsApi = {
   chooseWorkspace: () => ipcRenderer.invoke('settings:chooseWorkspace'),
   updateLayout: (settings) => ipcRenderer.invoke('settings:updateLayout', settings),
   updateHotkey: (settings) => ipcRenderer.invoke('settings:updateHotkey', settings),
+  getAgentSettings: () => ipcRenderer.invoke('agent:getSettings'),
+  updateAgentSettings: (input: UpdateAgentSettingsInput) => ipcRenderer.invoke('agent:updateSettings', input),
+  askAgent: (input: AskAgentInput) => ipcRenderer.invoke('agent:ask', input),
   listProjects: (workspacePath: string) => ipcRenderer.invoke('workspace:listProjects', workspacePath),
   createProject: (workspacePath: string, name: string) => ipcRenderer.invoke('project:create', workspacePath, name),
   openProject: (projectId: string) => ipcRenderer.invoke('project:open', projectId),

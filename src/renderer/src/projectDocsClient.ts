@@ -67,6 +67,21 @@ function createBrowserDemoApi(): ProjectDocsApi {
       state.settings = { ...state.settings, hotkey: settings };
       return state.settings;
     },
+    getAgentSettings: async () => ({
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4.1-mini',
+      apiKeyConfigured: false
+    }),
+    updateAgentSettings: async (input) => ({
+      baseUrl: input.baseUrl,
+      model: input.model,
+      apiKeyConfigured: Boolean(input.apiKey) && !input.clearApiKey
+    }),
+    askAgent: async () => ({
+      content: '浏览器演示模式不调用大模型 API，请在 Electron 客户端中使用智能问答。',
+      sources: [],
+      truncated: false
+    }),
     listProjects: async () => state.projects,
     createProject: async (_workspacePath, name) => {
       const createdAt = nowIso();

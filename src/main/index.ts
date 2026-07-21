@@ -11,10 +11,12 @@ import { stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppSettingsStore } from './services/appSettingsStore';
+import { AgentSettingsStore } from './services/agentSettingsStore';
 import { createDocumentPreview } from './services/documentPreview';
 import { sanitizeHotkeySettings } from './services/hotkeySettings';
 import { ProjectFileStore } from './services/projectFileStore';
 import { createProjectSharePackage } from './services/projectSharePackage';
+import { askProjectAgent } from './services/projectAgent';
 import {
   createSimpleModeDockWindowOptions,
   getSimpleModeDockBounds,
@@ -31,6 +33,7 @@ import {
 import type {
   AddOnlineDocumentInput,
   AddRemoteDirectoryInput,
+  AskAgentInput,
   AppLayoutSettings,
   CreateDirectoryInput,
   HotkeySettings,
@@ -42,7 +45,8 @@ import type {
   SimpleModeDockAction,
   SimpleModeDockMoveDelta,
   SimpleModeDockSnapshot,
-  SimpleModeDockSnapshotInput
+  SimpleModeDockSnapshotInput,
+  UpdateAgentSettingsInput
 } from '../shared/types';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -54,6 +58,7 @@ type SimpleModeDockOptions = {
 
 const projectStore = new ProjectFileStore();
 let settingsStore: AppSettingsStore;
+let agentSettingsStore: AgentSettingsStore;
 let mainWindow: BrowserWindow | null = null;
 let simpleModeDockWindow: BrowserWindow | null = null;
 let appTray: Tray | null = null;
@@ -895,6 +900,23 @@ function registerIpcHandlers(): void {
     return settingsStore.updateSettings({ hotkey: nextHotkey });
   });
 
+  ipcMain.handle('agent:getSettings', async () => agentSettingsStore.getSettings());
+
+  ipcMain.handle('agent:updateSettings', async (_event, input: UpdateAgentSettingsInput) => {
+    return agentSettingsStore.updateSettings(input);
+  });
+
+  ipcMain.handle('agent:ask', async (_event, input: AskAgentInput) => {
+    const details = await projectStore.loadProject(input.projectId);
+    const settings = await agentSettingsStore.getSettings();
+    const apiKey = await agentSettingsStore.getApiKey();
+    return askProjectAgent(details, input, {
+      baseUrl: settings.baseUrl,
+      model: settings.model,
+      apiKey
+    });
+  });
+
   ipcMain.handle('window:set-simple-mode-docked', async (event, docked: boolean) => {
     if (!isMainWindowSender(event)) {
       return;
@@ -1222,6 +1244,7 @@ function handleSecondInstance(): void {
 
 function startPrimaryApplication(): void {
   settingsStore = new AppSettingsStore(join(app.getPath('userData'), 'settings.json'));
+  agentSettingsStore = new AgentSettingsStore(join(app.getPath('userData'), 'agent-settings.json'));
   registerIpcHandlers();
   ensureAppTray();
   void settingsStore
