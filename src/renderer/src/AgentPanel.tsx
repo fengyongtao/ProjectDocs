@@ -3,7 +3,10 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   AlertCircle,
+  Check,
   ChevronDown,
+  Copy,
+  Cpu,
   FileText,
   Folder,
   History,
@@ -22,13 +25,15 @@ import type {
   AgentConversation,
   AgentConversationMessage,
   AgentConversationSummary,
+  AgentProviderType,
   AgentSettings,
   AgentSourceReadStatus,
   DocumentItem,
-  ProjectDetails
+  ProjectDetails,
+  UpdateAgentSettingsInput
 } from '../../shared/types';
 import { AgentConversationList } from './AgentConversationList';
-import { AgentRunSteps } from './AgentRunSteps';
+import { AgentRunSteps, AgentViewedFiles } from './AgentRunSteps';
 
 export interface AgentPanelProps {
   projectDetails: ProjectDetails;
@@ -49,6 +54,7 @@ export interface AgentPanelProps {
   onSend: (question: string) => Promise<void>;
   onCancel: () => Promise<void>;
   onRefresh: () => Promise<void>;
+  onUpdateModel?: (input: UpdateAgentSettingsInput) => Promise<void>;
 }
 
 export function AgentPanel(props: AgentPanelProps): JSX.Element {
@@ -328,44 +334,48 @@ export function AgentPanel(props: AgentPanelProps): JSX.Element {
           )}
 
           <form className="agent-composer" onSubmit={(event) => void submitQuestion(event)}>
-            <textarea
-              value={question}
-              disabled={!props.settings.apiKeyConfigured || !activeConversation || isRunning || isBusy}
-              placeholder={getComposerPlaceholder(props.settings.apiKeyConfigured, activeConversation, isRunning)}
-              rows={3}
-              aria-label="输入关于当前上下文的问题"
-              onChange={(event) => updateQuestion(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
-                  event.preventDefault();
-                  event.currentTarget.form?.requestSubmit();
-                }
-              }}
-            />
-            <div className="agent-composer-actions">
-              <span title={`${providerLabel} · ${props.settings.model}`}>
-                {providerLabel} · {props.settings.model}
-              </span>
-              {isRunning ? (
-                <button
-                  className="agent-stop"
-                  type="button"
-                  disabled={isCancelling}
-                  onClick={() => void cancelRun()}
-                >
-                  <Square size={13} fill="currentColor" />
-                  停止
-                </button>
-              ) : (
-                <button
-                  className="primary-button agent-send"
-                  type="submit"
-                  disabled={!props.settings.apiKeyConfigured || !activeConversation || !question.trim() || isBusy}
-                >
-                  <Send size={15} />
-                  发送
-                </button>
-              )}
+            <div className="agent-composer-shell">
+              <textarea
+                value={question}
+                disabled={!props.settings.apiKeyConfigured || !activeConversation || isRunning || isBusy}
+                placeholder={getComposerPlaceholder(props.settings.apiKeyConfigured, activeConversation, isRunning)}
+                rows={3}
+                aria-label="输入关于当前上下文的问题"
+                onChange={(event) => updateQuestion(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault();
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }}
+              />
+              <div className="agent-composer-actions">
+                <AgentModelSelector
+                  settings={props.settings}
+                  disabled={isRunning || isBusy}
+                  onUpdateModel={props.onUpdateModel}
+                />
+                {isRunning ? (
+                  <button
+                    className="agent-stop"
+                    type="button"
+                    disabled={isCancelling}
+                    onClick={() => void cancelRun()}
+                  >
+                    <Square size={13} fill="currentColor" />
+                    停止
+                  </button>
+                ) : (
+                  <button
+                    className="primary-button agent-send"
+                    type="submit"
+                    disabled={!props.settings.apiKeyConfigured || !activeConversation || !question.trim() || isBusy}
+                  >
+                    <Send size={15} />
+                    发送
+                  </button>
+                )}
+              </div>
             </div>
             <div className="agent-privacy-note">本地及在线文档内容仅在查询时发送到 {providerLabel}。</div>
           </form>
@@ -476,8 +486,8 @@ function AgentMessageView(props: {
     return (
       <article className={`agent-message user ${message.status}`}>
         <div className="agent-message-role">
-          <span>你</span>
           <time dateTime={message.createdAt}>{formatMessageTime(message.createdAt)}</time>
+          <span>你</span>
         </div>
         <div className="agent-message-content">{message.content}</div>
         {message.status === 'cancelled' && <div className="agent-message-state">已停止</div>}
@@ -489,11 +499,19 @@ function AgentMessageView(props: {
   return (
     <article className={`agent-message assistant ${message.status}`}>
       <div className="agent-message-role">
-        <span><Sparkles size={13} />项目助手</span>
+        <span className="agent-message-avatar"><Sparkles size={13} /></span>
+        <span className="agent-message-sender">项目助手</span>
         <time dateTime={message.createdAt}>{formatMessageTime(message.createdAt)}</time>
       </div>
       {message.steps && message.steps.length > 0 && (
         <AgentRunSteps steps={message.steps} status={message.status} />
+      )}
+      {message.sources && message.sources.length > 0 && (
+        <AgentViewedFiles
+          sources={message.sources}
+          status={message.status}
+          onOpenDocument={props.onOpenDocument}
+        />
       )}
       {message.content ? (
         <div className="agent-message-content">
@@ -505,45 +523,32 @@ function AgentMessageView(props: {
           </ReactMarkdown>
         </div>
       ) : isPending ? (
-        <div className="agent-live-status" role="status">
-          <LoaderCircle className="agent-spin" size={15} />
+        <div className="agent-thinking-indicator" role="status">
+          <span className="agent-thinking-dots" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </span>
           正在查询项目文档…
         </div>
       ) : null}
-      {(message.sources?.length ?? 0) > 0 || (message.omittedDocumentCount ?? 0) > 0 ? (
-        <details className="agent-sources">
-          <summary>
-            本次来源（{message.sources?.length ?? 0}）
-            {message.truncated ? '，部分内容已截断' : ''}
-          </summary>
-          {message.sources?.map((source) => (
-            <div className="agent-source-row" key={source.documentId} title={source.reason}>
-              <button
-                className="agent-source-open"
-                type="button"
-                title={source.url ?? source.projectRelativePath}
-                onClick={() => void props.onOpenDocument(source.documentId)}
-              >
-                <strong>{source.title}</strong>
-                <small>{source.url ?? source.projectRelativePath}</small>
-              </button>
-              <span className={`agent-source-status ${source.readStatus}`}>
-                {sourceStatusLabel(source.readStatus)}
-              </span>
-              {source.readStatus === 'login-required' && (
-                <button className="agent-source-login" type="button" onClick={() => void props.onOpenDocument(source.documentId)}>
-                  重新登录
-                </button>
-              )}
-            </div>
-          ))}
-          {(message.omittedDocumentCount ?? 0) > 0 && (
-            <div className="agent-source-omitted">
-              另有 {message.omittedDocumentCount} 个文档因限制未纳入本轮查询。
-            </div>
+      {message.content && !isPending && (
+        <div className="agent-message-actions">
+          <MessageCopyButton content={message.content} />
+          {canRetry && (
+            <button
+              className="agent-message-action"
+              type="button"
+              title="重新生成"
+              aria-label="重新生成"
+              disabled={props.isBusy || props.isConversationRunning}
+              onClick={() => void props.onRetry(props.previousUserQuestion as string)}
+            >
+              <RefreshCw size={14} />
+            </button>
           )}
-        </details>
-      ) : null}
+        </div>
+      )}
       {(message.error || message.status === 'failed' || message.status === 'interrupted') && (
         <div className="agent-run-error" role="alert">
           <AlertCircle size={16} />
@@ -754,4 +759,134 @@ function scrollMessagesToBottom(element: HTMLDivElement | null): void {
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+// 消息复制按钮
+function MessageCopyButton(props: { content: string }): JSX.Element {
+  const [copied, setCopied] = useState(false);
+
+  async function copy(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(props.content);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = props.content;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 2000);
+  }
+
+  return (
+    <button
+      className={copied ? 'agent-message-action copied' : 'agent-message-action'}
+      type="button"
+      title={copied ? '已复制' : '复制回答'}
+      aria-label={copied ? '已复制' : '复制回答'}
+      onClick={() => void copy()}
+    >
+      {copied ? <Check size={14} /> : <Copy size={14} />}
+    </button>
+  );
+}
+
+// 模型选择器组件
+interface ModelOption {
+  provider: AgentProviderType;
+  model: string;
+  label: string;
+  providerLabel: string;
+}
+
+const MODEL_OPTIONS: ModelOption[] = [
+  { provider: 'kimi', model: 'kimi-k2', label: 'Kimi-K2', providerLabel: 'Kimi' },
+  { provider: 'deepseek', model: 'deepseek-chat', label: 'DeepSeek-Chat', providerLabel: 'DeepSeek' },
+  { provider: 'openai', model: 'gpt-4.1-mini', label: 'GPT-4.1 Mini', providerLabel: 'OpenAI' },
+  { provider: 'openai', model: 'gpt-4.1', label: 'GPT-4.1', providerLabel: 'OpenAI' },
+];
+
+function AgentModelSelector(props: {
+  settings: AgentSettings;
+  disabled: boolean;
+  onUpdateModel?: (input: UpdateAgentSettingsInput) => Promise<void>;
+}): JSX.Element {
+  const [isOpen, setIsOpen] = useState(false);
+  const [isUpdating, setIsUpdating] = useState(false);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+
+  const currentModel = MODEL_OPTIONS.find(
+    (option) => option.provider === props.settings.provider && option.model === props.settings.model
+  );
+  const displayLabel = currentModel?.label ?? props.settings.model;
+
+  useEffect(() => {
+    function handleClickOutside(event: MouseEvent): void {
+      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+        setIsOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  async function selectModel(option: ModelOption): Promise<void> {
+    if (!props.onUpdateModel || isUpdating) return;
+    setIsUpdating(true);
+    try {
+      const preset = AGENT_PROVIDER_PRESETS[option.provider];
+      await props.onUpdateModel({
+        provider: option.provider,
+        baseUrl: preset.baseUrl,
+        model: option.model
+      });
+      setIsOpen(false);
+    } catch (error) {
+      console.error('Failed to update model:', error);
+    } finally {
+      setIsUpdating(false);
+    }
+  }
+
+  return (
+    <div className="agent-model-selector" ref={dropdownRef}>
+      <button
+        className={`agent-model-trigger ${isOpen ? 'open' : ''}`}
+        type="button"
+        disabled={props.disabled || isUpdating || !props.onUpdateModel}
+        onClick={() => setIsOpen(!isOpen)}
+        title={`当前模型: ${displayLabel}`}
+      >
+        <Cpu size={13} />
+        <span>{displayLabel}</span>
+        <ChevronDown size={12} className={isOpen ? 'rotated' : ''} />
+      </button>
+      {isOpen && (
+        <div className="agent-model-dropdown">
+          {MODEL_OPTIONS.map((option) => {
+            const isSelected = option.provider === props.settings.provider && option.model === props.settings.model;
+            return (
+              <button
+                key={`${option.provider}-${option.model}`}
+                className={`agent-model-option ${isSelected ? 'selected' : ''}`}
+                type="button"
+                disabled={isUpdating}
+                onClick={() => void selectModel(option)}
+              >
+                <span className="agent-model-option-check">
+                  {isSelected && <Check size={13} />}
+                </span>
+                <span className="agent-model-option-label">{option.label}</span>
+                <span className="agent-model-option-provider">{option.providerLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
