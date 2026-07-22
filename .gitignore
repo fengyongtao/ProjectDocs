@@ -3,6 +3,7 @@ out/
 dist/
 .superpowers/
 .superdesign/tmp/
+.worktrees/
 coverage/
 .vitest/
 *.log
