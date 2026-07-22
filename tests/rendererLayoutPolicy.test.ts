@@ -439,7 +439,10 @@ describe('renderer layout policy', () => {
 
     expect(rendererSource).toContain('isAppOverlayOpen');
     expect(rendererSource).toContain('isSimpleMode');
-    expect(rendererSource).toContain('setOnlineDocumentViewVisible(!isAppOverlayOpen && !isSimpleMode)');
+    expect(rendererSource).toContain('isOnlineNativePreviewActive');
+    expect(rendererSource).toContain(
+      'setOnlineDocumentViewVisible(\n      isOnlineNativePreviewActive && !isAppOverlayOpen && !isSimpleMode\n    )'
+    );
     expect(mainSource).toContain('setOnlineDocumentViewVisible');
     expect(mainSource).toContain('onlineDocumentViewVisibleRequested = visible');
     expect(mainSource).toContain('revealOnlineDocumentViewIfReady(onlineDocumentView)');

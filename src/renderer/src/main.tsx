@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -304,9 +304,18 @@ function App(): JSX.Element {
     isAgentConversationLoading
   ]);
 
+  const isOnlineNativePreviewActive =
+    !isProjectListOpen &&
+    !searchQuery &&
+    selectedDocumentId !== null &&
+    !isPreviewLoading &&
+    selectedDocumentPreview?.kind === 'online-native';
+
   useEffect(() => {
-    void projectDocs.setOnlineDocumentViewVisible(!isAppOverlayOpen && !isSimpleMode);
-  }, [isAppOverlayOpen, isSimpleMode]);
+    void projectDocs.setOnlineDocumentViewVisible(
+      isOnlineNativePreviewActive && !isAppOverlayOpen && !isSimpleMode
+    );
+  }, [isOnlineNativePreviewActive, isAppOverlayOpen, isSimpleMode]);
 
   useEffect(() => {
     return projectDocs.onSimpleModeDockStateChange((docked) => {
@@ -1573,7 +1582,7 @@ function App(): JSX.Element {
         }
         return completed;
       }
-      case 'add-local-document':
+      case 'add-local-document': {
         if (!projectDetails) {
           return false;
         }
@@ -1588,6 +1597,7 @@ function App(): JSX.Element {
           setExpandedDirectoryIds((current) => new Set<string>(current).add(dialog.directoryId));
         }
         return localCompleted;
+      }
       case 'add-online-document': {
         if (!projectDetails) {
           return false;
@@ -2003,6 +2013,10 @@ function App(): JSX.Element {
               onSend={sendAgentConversationQuestion}
               onCancel={cancelAgentConversationRun}
               onRefresh={refreshAgentConversations}
+              onUpdateModel={async (input) => {
+                const nextSettings = await projectDocs.updateAgentSettings(input);
+                applyAgentSettings(nextSettings);
+              }}
             />
           ) : isProjectListOpen ? (
             <ProjectSelection
