@@ -1,12 +1,13 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { safeStorage } from 'electron';
-import type { AgentSettings, UpdateAgentSettingsInput } from '../../shared/types';
+import { AGENT_PROVIDER_PRESETS, isAgentProviderType } from '../../shared/agentProviders';
+import type { AgentProviderType, AgentSettings, UpdateAgentSettingsInput } from '../../shared/types';
 
-const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
-const DEFAULT_MODEL = 'gpt-4.1-mini';
+const DEFAULT_PROVIDER: AgentProviderType = 'openai';
 
 interface StoredAgentSettings {
+  provider: AgentProviderType;
   baseUrl: string;
   model: string;
   encryptedApiKey?: string;
@@ -18,6 +19,7 @@ export class AgentSettingsStore {
   async getSettings(): Promise<AgentSettings> {
     const stored = await this.readSettings();
     return {
+      provider: stored.provider,
       baseUrl: stored.baseUrl,
       model: stored.model,
       apiKeyConfigured: Boolean(stored.encryptedApiKey || process.env.PROJECT_DOCS_AI_API_KEY)
@@ -26,6 +28,7 @@ export class AgentSettingsStore {
 
   async updateSettings(input: UpdateAgentSettingsInput): Promise<AgentSettings> {
     const current = await this.readSettings();
+    const provider = isAgentProviderType(input.provider) ? input.provider : DEFAULT_PROVIDER;
     const baseUrl = sanitizeBaseUrl(input.baseUrl);
     const model = input.model.trim();
     if (!model) {
@@ -41,7 +44,7 @@ export class AgentSettingsStore {
       encryptedApiKey = safeStorage.encryptString(apiKey).toString('base64');
     }
 
-    await this.writeSettings({ baseUrl, model, encryptedApiKey });
+    await this.writeSettings({ provider, baseUrl, model, encryptedApiKey });
     return this.getSettings();
   }
 
@@ -69,13 +72,17 @@ export class AgentSettingsStore {
   private async readSettings(): Promise<StoredAgentSettings> {
     try {
       const stored = JSON.parse(await readFile(this.settingsPath, 'utf-8')) as Partial<StoredAgentSettings>;
+      const provider = isAgentProviderType(stored.provider) ? stored.provider : DEFAULT_PROVIDER;
+      const preset = AGENT_PROVIDER_PRESETS[provider];
       return {
-        baseUrl: sanitizeBaseUrl(stored.baseUrl ?? DEFAULT_BASE_URL),
-        model: stored.model?.trim() || DEFAULT_MODEL,
+        provider,
+        baseUrl: sanitizeBaseUrl(stored.baseUrl ?? preset.baseUrl),
+        model: stored.model?.trim() || preset.model,
         encryptedApiKey: stored.encryptedApiKey
       };
     } catch {
-      return { baseUrl: DEFAULT_BASE_URL, model: DEFAULT_MODEL };
+      const preset = AGENT_PROVIDER_PRESETS[DEFAULT_PROVIDER];
+      return { provider: DEFAULT_PROVIDER, baseUrl: preset.baseUrl, model: preset.model };
     }
   }
 

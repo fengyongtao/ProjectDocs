@@ -10,6 +10,12 @@ The current design task adds an intelligent Q&A surface whose context is managed
 - With no explicit context entries, the whole current project is used. Right-clicking a directory or file in the left tree opens the existing-style context menu with `添加到上下文`; directories include all descendants.
 - Multiple directories and files may be added. The Q&A panel shows compact removable context chips, deduplicates effective documents, and provides `恢复整个项目`. A blank tree-area context menu may also expose `使用整个项目作为上下文`.
 - The context summary shows registered documents, readable local text, online documents, included sources, and omitted/degraded sources for the effective context.
+- The agent surface is an editor-style conversation workspace. Its compact header contains history, the current conversation title, new conversation, and close actions. History uses a full-panel/slide-over mode rather than a second permanent column.
+- Durable conversations are separate from context selections: the same context may have multiple named conversations. Switching document preview, information, project list, or normal/simple mode must never visually imply that the active conversation was cleared.
+- Collapse context chips and metrics behind a compact disclosure row so the message stream remains the dominant scroll region at the normal 360-400px panel width.
+- Show only observable agent activity (`search`, `read`, `answer`) in a compact collapsible timeline. Never show hidden reasoning or chain-of-thought.
+- Running, failed, cancelled, and interrupted turns remain visible. Running turns expose a stop action; failed/interrupted turns preserve the question and expose retry.
+- The message stream is the only vertical scrolling region. Header, compact context row, privacy/provider note, and composer remain reachable while long Markdown answers scroll.
 - Source states are explicit text badges: `等待读取`, `正在加载`, `正文已提取`, `需要重新登录`, `网站不允许读取`, `仅使用元数据`.
 - Before a question is sent, show a muted privacy line explaining that selected local and online content will be sent to the configured model provider.
 - Online-domain authorization is a focused modal using the existing dialog language. It names the domain, explains persisted-login reuse, and offers `暂不读取` and `允许本次读取`; the prototype never reads real content.

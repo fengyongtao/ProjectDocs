@@ -22,25 +22,34 @@ export type DocumentPreviewKind =
 export type DirectoryKind = 'local' | 'remote';
 export type AppLayoutMode = 'normal' | 'simple';
 export type SimpleModeDockAction = 'expand' | 'openProjectList' | 'openSettings';
-export type AgentScopeType = 'project' | 'directory' | 'document';
+export type AgentProviderType = 'openai' | 'deepseek' | 'kimi' | 'custom';
+export type AgentContextSelectionKind = 'directory' | 'document';
+export type AgentSourceReadStatus =
+  | 'included'
+  | 'metadata-only'
+  | 'login-required'
+  | 'unsupported'
+  | 'timeout'
+  | 'failed';
 
 export interface AgentSettings {
+  provider: AgentProviderType;
   baseUrl: string;
   model: string;
   apiKeyConfigured: boolean;
 }
 
 export interface UpdateAgentSettingsInput {
+  provider: AgentProviderType;
   baseUrl: string;
   model: string;
   apiKey?: string;
   clearApiKey?: boolean;
 }
 
-export interface AgentScope {
-  type: AgentScopeType;
-  directoryId?: string;
-  documentId?: string;
+export interface AgentContextSelection {
+  kind: AgentContextSelectionKind;
+  id: string;
 }
 
 export interface AgentChatMessage {
@@ -50,7 +59,7 @@ export interface AgentChatMessage {
 
 export interface AskAgentInput {
   projectId: string;
-  scope: AgentScope;
+  contextSelections: AgentContextSelection[];
   question: string;
   history: AgentChatMessage[];
 }
@@ -59,6 +68,9 @@ export interface AgentSource {
   documentId: string;
   title: string;
   projectRelativePath: string;
+  url?: string;
+  sourceType: 'local' | 'remote' | 'online';
+  readStatus: AgentSourceReadStatus;
   contentIncluded: boolean;
   reason?: string;
 }
@@ -67,6 +79,80 @@ export interface AgentAnswer {
   content: string;
   sources: AgentSource[];
   truncated: boolean;
+  omittedDocumentCount: number;
+  steps?: AgentRunStep[];
+}
+
+export type AgentConversationStatus = 'idle' | 'running' | 'failed' | 'cancelled' | 'interrupted';
+export type AgentMessageStatus = 'pending' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
+export type AgentRunStepKind = 'search' | 'read' | 'answer';
+export type AgentRunStepStatus = 'running' | 'completed' | 'failed';
+
+export interface AgentRunStep {
+  id: string;
+  kind: AgentRunStepKind;
+  title: string;
+  detail?: string;
+  status: AgentRunStepStatus;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface AgentConversationMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+  status: AgentMessageStatus;
+  sources?: AgentSource[];
+  truncated?: boolean;
+  omittedDocumentCount?: number;
+  steps?: AgentRunStep[];
+  error?: string;
+}
+
+export interface AgentConversationSummary {
+  id: string;
+  projectId: string;
+  title: string;
+  contextSelections: AgentContextSelection[];
+  status: AgentConversationStatus;
+  messageCount: number;
+  lastMessagePreview?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentConversation extends AgentConversationSummary {
+  messages: AgentConversationMessage[];
+  lastError?: string;
+}
+
+export interface CreateAgentConversationInput {
+  projectId: string;
+  contextSelections: AgentContextSelection[];
+}
+
+export interface RenameAgentConversationInput {
+  projectId: string;
+  conversationId: string;
+  title: string;
+}
+
+export interface DeleteAgentConversationInput {
+  projectId: string;
+  conversationId: string;
+}
+
+export interface SendAgentConversationMessageInput {
+  projectId: string;
+  conversationId: string;
+  question: string;
+}
+
+export interface CancelAgentConversationRunInput {
+  projectId: string;
+  conversationId: string;
 }
 
 export interface WorkspaceSettings {
@@ -247,6 +333,13 @@ export interface ProjectDocsApi {
   getAgentSettings: () => Promise<AgentSettings>;
   updateAgentSettings: (input: UpdateAgentSettingsInput) => Promise<AgentSettings>;
   askAgent: (input: AskAgentInput) => Promise<AgentAnswer>;
+  listAgentConversations: (projectId: string) => Promise<AgentConversationSummary[]>;
+  createAgentConversation: (input: CreateAgentConversationInput) => Promise<AgentConversation>;
+  getAgentConversation: (projectId: string, conversationId: string) => Promise<AgentConversation>;
+  renameAgentConversation: (input: RenameAgentConversationInput) => Promise<AgentConversation>;
+  deleteAgentConversation: (input: DeleteAgentConversationInput) => Promise<void>;
+  sendAgentConversationMessage: (input: SendAgentConversationMessageInput) => Promise<AgentConversation>;
+  cancelAgentConversationRun: (input: CancelAgentConversationRunInput) => Promise<AgentConversation>;
   listProjects: (workspacePath: string) => Promise<ProjectInfo[]>;
   createProject: (workspacePath: string, name: string) => Promise<ProjectInfo>;
   openProject: (projectId: string) => Promise<ProjectDetails>;

@@ -4,11 +4,18 @@ import { DEFAULT_LAYOUT_SETTINGS, sanitizeLayoutSettings } from '../../shared/la
 import type {
   AddOnlineDocumentInput,
   AddRemoteDirectoryInput,
+  AgentConversation,
+  AgentConversationMessage,
   CreateDirectoryInput,
   DocumentItem,
   ProjectDetails,
   ProjectDocsApi,
   ProjectInfo,
+  CancelAgentConversationRunInput,
+  CreateAgentConversationInput,
+  DeleteAgentConversationInput,
+  RenameAgentConversationInput,
+  SendAgentConversationMessageInput,
   RenameDirectoryInput,
   RenameDocumentInput,
   MoveDocumentInput,
@@ -42,6 +49,7 @@ function createBrowserDemoApi(): ProjectDocsApi {
     settings: WorkspaceSettings;
     projects: ProjectInfo[];
     details: Map<string, ProjectDetails>;
+    conversations: Map<string, AgentConversation[]>;
   } = {
     settings: {
       workspacePath: 'BrowserDemoWorkspace',
@@ -53,7 +61,8 @@ function createBrowserDemoApi(): ProjectDocsApi {
       }
     },
     projects: [],
-    details: new Map<string, ProjectDetails>()
+    details: new Map<string, ProjectDetails>(),
+    conversations: new Map<string, AgentConversation[]>()
   };
 
   return {
@@ -68,11 +77,13 @@ function createBrowserDemoApi(): ProjectDocsApi {
       return state.settings;
     },
     getAgentSettings: async () => ({
+      provider: 'openai',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4.1-mini',
       apiKeyConfigured: false
     }),
     updateAgentSettings: async (input) => ({
+      provider: input.provider,
       baseUrl: input.baseUrl,
       model: input.model,
       apiKeyConfigured: Boolean(input.apiKey) && !input.clearApiKey
@@ -80,8 +91,93 @@ function createBrowserDemoApi(): ProjectDocsApi {
     askAgent: async () => ({
       content: '浏览器演示模式不调用大模型 API，请在 Electron 客户端中使用智能问答。',
       sources: [],
-      truncated: false
+      truncated: false,
+      omittedDocumentCount: 0
     }),
+    listAgentConversations: async (projectId: string) => state.conversations.get(projectId) ?? [],
+    createAgentConversation: async (input: CreateAgentConversationInput) => {
+      const createdAt = nowIso();
+      const conversation: AgentConversation = {
+        id: createId('agent-conversation'),
+        projectId: input.projectId,
+        title: `会话 ${(state.conversations.get(input.projectId)?.length ?? 0) + 1}`,
+        contextSelections: input.contextSelections,
+        status: 'idle',
+        messageCount: 0,
+        createdAt,
+        updatedAt: createdAt,
+        messages: []
+      };
+      const list = state.conversations.get(input.projectId) ?? [];
+      state.conversations.set(input.projectId, [...list, conversation]);
+      return conversation;
+    },
+    getAgentConversation: async (projectId: string, conversationId: string) => {
+      const conversation = state.conversations.get(projectId)?.find((item: AgentConversation) => item.id === conversationId);
+      if (!conversation) {
+        throw new Error(`无法找到会话 ${conversationId}`);
+      }
+      return conversation;
+    },
+    renameAgentConversation: async (input: RenameAgentConversationInput) => {
+      const list = state.conversations.get(input.projectId) ?? [];
+      const index = list.findIndex((item: AgentConversation) => item.id === input.conversationId);
+      if (index === -1) {
+        throw new Error(`无法找到会话 ${input.conversationId}`);
+      }
+      const conversation = list[index];
+      conversation.title = input.title;
+      conversation.updatedAt = nowIso();
+      state.conversations.set(input.projectId, [...list.slice(0, index), conversation, ...list.slice(index + 1)]);
+      return conversation;
+    },
+    deleteAgentConversation: async (input: DeleteAgentConversationInput) => {
+      const list = state.conversations.get(input.projectId) ?? [];
+      state.conversations.set(
+        input.projectId,
+        list.filter((item: AgentConversation) => item.id !== input.conversationId)
+      );
+      return;
+    },
+    sendAgentConversationMessage: async (input: SendAgentConversationMessageInput) => {
+      const list = state.conversations.get(input.projectId) ?? [];
+      const index = list.findIndex((item: AgentConversation) => item.id === input.conversationId);
+      if (index === -1) {
+        throw new Error(`无法找到会话 ${input.conversationId}`);
+      }
+      const conversation = list[index];
+      const now = nowIso();
+      const userMessage: AgentConversationMessage = {
+        id: createId('agent-message'),
+        role: 'user',
+        content: input.question,
+        createdAt: now,
+        status: 'completed'
+      };
+      const assistantMessage: AgentConversationMessage = {
+        id: createId('agent-message'),
+        role: 'assistant',
+        content: '当前演示环境暂不支持发送问题给模型，请在 Electron 客户端完成对话。',
+        createdAt: nowIso(),
+        status: 'completed'
+      };
+      conversation.messages.push(userMessage, assistantMessage);
+      conversation.messageCount = conversation.messages.length;
+      conversation.updatedAt = nowIso();
+      state.conversations.set(input.projectId, [...list.slice(0, index), conversation, ...list.slice(index + 1)]);
+      return conversation;
+    },
+    cancelAgentConversationRun: async (input: CancelAgentConversationRunInput) => {
+      const conversation = state.conversations
+        .get(input.projectId)
+        ?.find((item: AgentConversation) => item.id === input.conversationId);
+      if (!conversation) {
+        throw new Error(`无法找到会话 ${input.conversationId}`);
+      }
+      conversation.status = 'cancelled';
+      conversation.updatedAt = nowIso();
+      return conversation;
+    },
     listProjects: async () => state.projects,
     createProject: async (_workspacePath, name) => {
       const createdAt = nowIso();

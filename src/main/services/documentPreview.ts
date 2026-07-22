@@ -1,7 +1,8 @@
-import { readFile } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { open, readFile } from 'node:fs/promises';
+import { extname } from 'node:path';
 import { shouldUseOnlineDocumentNativeView } from '../../shared/onlinePreview';
 import type { DocumentItem, DocumentPreview, ProjectDetails } from '../../shared/types';
+import { resolveDocumentAbsolutePath, resolveReadableDocumentAbsolutePath } from './projectPath';
 
 const TEXT_MIME_TYPES = new Map<string, string>([
   ['.md', 'text/markdown'],
@@ -35,7 +36,7 @@ export async function createDocumentPreview(details: ProjectDetails, document: D
     };
   }
 
-  const absolutePath = getDocumentAbsolutePath(details, document);
+  const absolutePath = resolveDocumentAbsolutePath(details, document);
   const extension = extname(document.projectRelativePath).toLocaleLowerCase();
   const textContent = await readDocumentTextContent(details, document);
   if (textContent) {
@@ -83,8 +84,9 @@ export async function createDocumentPreview(details: ProjectDetails, document: D
 
 export async function readDocumentTextContent(
   details: ProjectDetails,
-  document: DocumentItem
-): Promise<{ mimeType: string; content: string } | null> {
+  document: DocumentItem,
+  options: { maximumBytes?: number } = {}
+): Promise<{ mimeType: string; content: string; bytesRead: number; truncated: boolean } | null> {
   if (document.kind === 'online') {
     return null;
   }
@@ -93,17 +95,37 @@ export async function readDocumentTextContent(
   if (!mimeType) {
     return null;
   }
-  return {
-    mimeType,
-    content: await readFile(getDocumentAbsolutePath(details, document), 'utf-8')
-  };
+  const absolutePath = await resolveReadableDocumentAbsolutePath(details, document);
+  const fileContent = await readTextFile(absolutePath, options.maximumBytes);
+  return { mimeType, ...fileContent };
 }
 
-function getDocumentAbsolutePath(details: ProjectDetails, document: DocumentItem): string {
-  if (document.storageType === 'RemoteFile' && document.originalPath) {
-    return document.originalPath;
+async function readTextFile(
+  path: string,
+  maximumBytes: number | undefined
+): Promise<{ content: string; bytesRead: number; truncated: boolean }> {
+  if (maximumBytes === undefined) {
+    const content = await readFile(path, 'utf-8');
+    return { content, bytesRead: Buffer.byteLength(content, 'utf-8'), truncated: false };
   }
-  return join(details.project.path, document.projectRelativePath);
+  if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) {
+    throw new Error('文本读取字节上限必须是正整数');
+  }
+
+  const handle = await open(path, 'r');
+  try {
+    const buffer = Buffer.alloc(maximumBytes + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const truncated = bytesRead > maximumBytes;
+    const includedBytes = Math.min(bytesRead, maximumBytes);
+    return {
+      content: buffer.subarray(0, includedBytes).toString('utf-8'),
+      bytesRead: includedBytes,
+      truncated
+    };
+  } finally {
+    await handle.close();
+  }
 }
 
 async function readDataUrl(path: string, mimeType: string): Promise<string> {

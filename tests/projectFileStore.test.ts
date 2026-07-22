@@ -33,6 +33,49 @@ describe('ProjectFileStore', () => {
     }
   });
 
+  test('rejects a project index whose canonical project path was tampered', async () => {
+    const project = await store.createProject(workspacePath, '路径边界');
+    const details = await store.loadProject(project.id);
+    details.project.path = workspacePath;
+    await writeFile(
+      join(project.path, '.project-docs', 'project.json'),
+      `${JSON.stringify(details, null, 2)}\n`,
+      'utf-8'
+    );
+
+    await expect(store.loadProject(project.id)).rejects.toThrow(
+      '项目索引中的项目路径与工作空间登记路径不一致'
+    );
+  });
+
+  test('rejects a project index containing a document path outside the project', async () => {
+    const project = await store.createProject(workspacePath, '文档路径边界');
+    const details = await store.loadProject(project.id);
+    details.documents.push({
+      id: 'tampered-document',
+      title: '越界文档',
+      kind: 'local',
+      storageType: 'MarkdownFile',
+      directoryId: details.treeNodes[0].id,
+      projectRelativePath: '../outside-secret.md',
+      tags: [],
+      note: '',
+      createdAt: details.project.createdAt,
+      updatedAt: details.project.updatedAt,
+      lastOpenedAt: null,
+      favorite: false
+    });
+    await writeFile(
+      join(project.path, '.project-docs', 'project.json'),
+      `${JSON.stringify(details, null, 2)}\n`,
+      'utf-8'
+    );
+
+    await expect(store.loadProject(project.id)).rejects.toThrow(
+      '项目文档路径必须位于项目目录内'
+    );
+  });
+
   test('rejects project names that cannot produce a valid folder name', async () => {
     await expect(store.createProject(workspacePath, '...')).rejects.toThrow(
       '项目名称不能生成有效文件名'

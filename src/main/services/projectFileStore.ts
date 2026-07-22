@@ -2,6 +2,11 @@ import { copyFile, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } f
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FIXED_STAGE_DEFINITIONS } from '../../shared/stages';
+import {
+  assertRealPathInsideRoot,
+  resolveDocumentAbsolutePath,
+  resolveProjectRelativePath
+} from './projectPath';
 import type {
   AddLocalDirectoryInput,
   AddLocalDocumentInput,
@@ -56,6 +61,7 @@ export class ProjectFileStore {
     for (const project of registry.projects) {
       try {
         await stat(this.projectMetadataPath(project.path));
+        await assertRealPathInsideRoot(workspacePath, project.path, '项目路径必须位于工作空间内');
         this.projectPaths.set(project.id, project.path);
         existingProjects.push(project);
       } catch {
@@ -98,7 +104,8 @@ export class ProjectFileStore {
   async loadProject(projectId: string): Promise<ProjectDetails> {
     const projectPath = this.resolveProjectPath(projectId);
     const details = JSON.parse(await readFile(this.projectMetadataPath(projectPath), 'utf-8')) as ProjectDetails;
-    this.projectPaths.set(details.project.id, details.project.path);
+    validateLoadedProject(details, projectId, projectPath);
+    this.projectPaths.set(projectId, projectPath);
     if (await hydrateExistingRemoteDirectories(details)) {
       touchProject(details);
       await this.writeProject(details);
@@ -432,7 +439,7 @@ export class ProjectFileStore {
     );
     const nextRelativePath = toProjectRelativePath(directory.relativePath, nextFileName);
 
-    await rename(join(details.project.path, document.projectRelativePath), join(details.project.path, nextRelativePath));
+    await rename(resolveDocumentAbsolutePath(details, document), join(details.project.path, nextRelativePath));
 
     document.title = title;
     document.projectRelativePath = nextRelativePath;
@@ -463,7 +470,7 @@ export class ProjectFileStore {
     const targetRelativePath = toProjectRelativePath(targetDirectory.relativePath, targetFileName);
 
     await rename(
-      join(details.project.path, document.projectRelativePath),
+      resolveDocumentAbsolutePath(details, document),
       join(details.project.path, targetRelativePath)
     );
 
@@ -479,7 +486,7 @@ export class ProjectFileStore {
     const details = await this.loadProject(projectId);
     const document = findDocument(details, documentId);
     if (!isRemoteDocument(document)) {
-      await rm(join(details.project.path, document.projectRelativePath), { force: true });
+      await rm(resolveDocumentAbsolutePath(details, document), { force: true });
     }
     details.documents = details.documents.filter((candidate) => candidate.id !== document.id);
     touchProject(details);
@@ -529,10 +536,7 @@ export class ProjectFileStore {
   }
 
   getDocumentAbsolutePath(details: ProjectDetails, document: DocumentItem): string {
-    if (isRemoteDocument(document)) {
-      return document.originalPath;
-    }
-    return join(details.project.path, document.projectRelativePath);
+    return resolveDocumentAbsolutePath(details, document);
   }
 
   getDirectoryAbsolutePath(details: ProjectDetails, directory: TreeNode): string {
@@ -615,6 +619,33 @@ export class ProjectFileStore {
   private async writeProject(details: ProjectDetails): Promise<void> {
     await writeJson(this.projectMetadataPath(details.project.path), details);
   }
+}
+
+function validateLoadedProject(details: ProjectDetails, projectId: string, projectPath: string): void {
+  if (!details?.project || details.project.id !== projectId) {
+    throw new Error('项目索引中的项目 ID 与登记项目不一致');
+  }
+  if (normalizePathForComparison(details.project.path) !== normalizePathForComparison(projectPath)) {
+    throw new Error('项目索引中的项目路径与工作空间登记路径不一致');
+  }
+  if (!Array.isArray(details.treeNodes) || !Array.isArray(details.documents)) {
+    throw new Error('项目索引中的目录或文档列表格式无效');
+  }
+
+  details.project.path = projectPath;
+  for (const directory of details.treeNodes) {
+    if (directory.relativePath) {
+      resolveProjectRelativePath(projectPath, directory.relativePath);
+    }
+  }
+  for (const document of details.documents) {
+    resolveProjectRelativePath(projectPath, document.projectRelativePath);
+  }
+}
+
+function normalizePathForComparison(path: string): string {
+  const normalizedPath = resolve(path);
+  return process.platform === 'win32' ? normalizedPath.toLocaleLowerCase() : normalizedPath;
 }
 
 function isRemoteDirectory(node: TreeNode): node is TreeNode & { directoryKind: 'remote'; remotePath: string } {

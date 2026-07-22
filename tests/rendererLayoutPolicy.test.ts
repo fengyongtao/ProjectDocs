@@ -14,6 +14,16 @@ describe('renderer layout policy', () => {
     expect(styles).not.toContain('min-height: 520px');
   });
 
+  test('keeps right-side panels and actions visible in a non-maximized window', async () => {
+    const styles = await readFile('src/renderer/src/styles.css', 'utf-8');
+
+    expect(styles).toContain('--workbench-sidebar-column: max(220px, min(var(--sidebar-width, 286px), 30vw))');
+    expect(styles).toContain('--workbench-inspector-column: max(220px, min(286px, 22vw))');
+    expect(styles).toContain('--workbench-agent-column: max(300px, min(400px, 30vw))');
+    expect(styles).toMatch(/\.workbench\s*{[^}]*minmax\(320px, 1fr\)[^}]*var\(--workbench-inspector-column\)[^}]*48px;/s);
+    expect(styles).toMatch(/\.workbench\.agent-open\s*{[^}]*minmax\(280px, 1fr\)[^}]*var\(--workbench-agent-column\)[^}]*48px;/s);
+  });
+
   test('does not render a redundant in-app application title bar', async () => {
     const rendererSource = await readFile('src/renderer/src/main.tsx', 'utf-8');
     const styles = await readFile('src/renderer/src/styles.css', 'utf-8');

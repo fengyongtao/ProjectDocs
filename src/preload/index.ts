@@ -5,11 +5,16 @@ import type {
   AddOnlineDocumentInput,
   AddRemoteDirectoryInput,
   AskAgentInput,
+  CancelAgentConversationRunInput,
   CreateDirectoryInput,
+  CreateAgentConversationInput,
+  DeleteAgentConversationInput,
   OnlineDocumentAuthEvent,
   ProjectDocsApi,
   RenameDirectoryInput,
   RenameDocumentInput,
+  RenameAgentConversationInput,
+  SendAgentConversationMessageInput,
   MoveDocumentInput,
   SimpleModeDockAction,
   SimpleModeDockMoveDelta,
@@ -28,6 +33,19 @@ const api: ProjectDocsApi = {
   getAgentSettings: () => ipcRenderer.invoke('agent:getSettings'),
   updateAgentSettings: (input: UpdateAgentSettingsInput) => ipcRenderer.invoke('agent:updateSettings', input),
   askAgent: (input: AskAgentInput) => ipcRenderer.invoke('agent:ask', input),
+  listAgentConversations: (projectId: string) => ipcRenderer.invoke('agent:conversations:list', projectId),
+  createAgentConversation: (input: CreateAgentConversationInput) =>
+    ipcRenderer.invoke('agent:conversations:create', input),
+  getAgentConversation: (projectId: string, conversationId: string) =>
+    ipcRenderer.invoke('agent:conversations:get', projectId, conversationId),
+  renameAgentConversation: (input: RenameAgentConversationInput) =>
+    ipcRenderer.invoke('agent:conversations:rename', input),
+  deleteAgentConversation: (input: DeleteAgentConversationInput) =>
+    ipcRenderer.invoke('agent:conversations:delete', input),
+  sendAgentConversationMessage: (input: SendAgentConversationMessageInput) =>
+    ipcRenderer.invoke('agent:conversations:send', input),
+  cancelAgentConversationRun: (input: CancelAgentConversationRunInput) =>
+    ipcRenderer.invoke('agent:conversations:cancel', input),
   listProjects: (workspacePath: string) => ipcRenderer.invoke('workspace:listProjects', workspacePath),
   createProject: (workspacePath: string, name: string) => ipcRenderer.invoke('project:create', workspacePath, name),
   openProject: (projectId: string) => ipcRenderer.invoke('project:open', projectId),

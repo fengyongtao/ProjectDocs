@@ -27,9 +27,11 @@ import {
   ZoomOut
 } from 'lucide-react';
 import type {
-  AgentAnswer,
-  AgentChatMessage,
-  AgentScope,
+  AgentContextSelection,
+  AgentConversation,
+  AgentConversationMessage,
+  AgentConversationSummary,
+  AgentProviderType,
   AgentSettings,
   AppLayoutSettings,
   AppLayoutMode,
@@ -46,7 +48,8 @@ import type {
 } from '../../shared/types';
 import type { DocumentPreview } from '../../shared/types';
 import { createProjectDocsClient } from './projectDocsClient';
-import { AgentPanel } from './AgentPanel';
+import { AgentPanel, NonNavigatingMarkdownLink } from './AgentPanel';
+import { AGENT_PROVIDER_PRESETS } from '../../shared/agentProviders';
 import { documentDisplayName, documentStorageDisplayLabel } from './documentDisplay';
 import {
   filterDirectoryTreeForSearch,
@@ -114,6 +117,19 @@ type RecentlyAddedTreeItems = {
   primaryItem: TreeItemReference;
 };
 
+export interface AgentWorkspaceRequestToken {
+  projectId: string;
+  epoch: number;
+}
+
+export function isAgentWorkspaceRequestCurrent(
+  request: AgentWorkspaceRequestToken,
+  activeProjectId: string | null,
+  currentEpoch: number
+): boolean {
+  return request.projectId === activeProjectId && request.epoch === currentEpoch;
+}
+
 type ActionDialogState =
   | { type: 'create-directory'; directoryId: string | null; name: string }
   | { type: 'rename-directory'; directoryId: string; name: string }
@@ -141,7 +157,9 @@ const RECENT_TREE_ITEM_HIGHLIGHT_MS = 3200;
 const EMPTY_TREE_ITEM_IDS: ReadonlySet<string> = new Set<string>();
 const INTERNAL_DOCUMENT_DRAG_TYPE = 'application/x-projectdocs-document';
 
-const projectDocsClient = createProjectDocsClient(window.projectDocs);
+const projectDocsClient = createProjectDocsClient(
+  typeof window === 'undefined' ? undefined : window.projectDocs
+);
 const projectDocs = projectDocsClient.api;
 
 function App(): JSX.Element {
@@ -188,14 +206,20 @@ function App(): JSX.Element {
   const [settingsDialogError, setSettingsDialogError] = useState<string | null>(null);
   const [isSettingsDialogSubmitting, setIsSettingsDialogSubmitting] = useState<boolean>(false);
   const [agentSettings, setAgentSettings] = useState<AgentSettings>({
+    provider: 'openai',
     baseUrl: 'https://api.openai.com/v1',
     model: 'gpt-4.1-mini',
     apiKeyConfigured: false
   });
+  const [agentProviderDraft, setAgentProviderDraft] = useState<AgentProviderType>('openai');
   const [agentBaseUrlDraft, setAgentBaseUrlDraft] = useState<string>('https://api.openai.com/v1');
   const [agentModelDraft, setAgentModelDraft] = useState<string>('gpt-4.1-mini');
   const [agentApiKeyDraft, setAgentApiKeyDraft] = useState<string>('');
   const [isAgentPanelOpen, setIsAgentPanelOpen] = useState<boolean>(false);
+  const [agentContextSelections, setAgentContextSelections] = useState<AgentContextSelection[]>([]);
+  const [agentConversations, setAgentConversations] = useState<AgentConversationSummary[]>([]);
+  const [activeAgentConversation, setActiveAgentConversation] = useState<AgentConversation | null>(null);
+  const [isAgentConversationLoading, setIsAgentConversationLoading] = useState<boolean>(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(DEFAULT_LAYOUT_SETTINGS.sidebarWidth);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(DEFAULT_LAYOUT_SETTINGS.sidebarOpen);
   const [documentDetailsOpen, setDocumentDetailsOpen] = useState<boolean>(
@@ -206,10 +230,14 @@ function App(): JSX.Element {
   const [isSidebarResizing, setIsSidebarResizing] = useState<boolean>(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const dockActionHandlerRef = useRef<(action: SimpleModeDockAction) => void>(() => undefined);
+  const activeAgentConversationIdsRef = useRef<Map<string, string>>(new Map<string, string>());
+  const activeProjectIdRef = useRef<string | null>(null);
+  const agentWorkspaceRequestEpochRef = useRef<number>(0);
   const isSimpleMode = settings.layout.mode === 'simple';
   const isAppOverlayOpen = Boolean(actionDialog || isSettingsDialogOpen);
   const activeDocumentTabId = selectedDocumentId;
   const isDocumentTabBatchMenuOpen = Boolean(documentTabBatchMenuPosition);
+  activeProjectIdRef.current = activeProject?.project.id ?? null;
 
   useEffect(() => {
     if (!recentlyAddedTreeItems) {
@@ -237,6 +265,44 @@ function App(): JSX.Element {
   useEffect(() => {
     void bootstrap();
   }, []);
+
+  useEffect(() => {
+    const projectId = activeProject?.project.id;
+    if (!projectId) {
+      agentWorkspaceRequestEpochRef.current += 1;
+      setAgentConversations([]);
+      setActiveAgentConversation(null);
+      setIsAgentConversationLoading(false);
+      return;
+    }
+    void loadAgentWorkspace(projectId, activeAgentConversationIdsRef.current.get(projectId));
+  }, [activeProject?.project.id]);
+
+  useEffect(() => {
+    if (
+      !activeProject
+      || !activeAgentConversation
+      || activeAgentConversation.status !== 'running'
+      || isAgentConversationLoading
+    ) {
+      return;
+    }
+    const projectId = activeProject.project.id;
+    const conversationId = activeAgentConversation.id;
+    const request: AgentWorkspaceRequestToken = {
+      projectId,
+      epoch: agentWorkspaceRequestEpochRef.current
+    };
+    const timer = window.setInterval(() => {
+      void refreshRunningAgentConversation(projectId, conversationId, request);
+    }, 900);
+    return () => window.clearInterval(timer);
+  }, [
+    activeAgentConversation?.id,
+    activeAgentConversation?.status,
+    activeProject?.project.id,
+    isAgentConversationLoading
+  ]);
 
   useEffect(() => {
     void projectDocs.setOnlineDocumentViewVisible(!isAppOverlayOpen && !isSimpleMode);
@@ -422,6 +488,11 @@ function App(): JSX.Element {
       setSelectedDocumentId(null);
       setSelectedDocumentPreview(null);
       setOpenDocumentTabIds([]);
+      agentWorkspaceRequestEpochRef.current += 1;
+      setAgentConversations([]);
+      setActiveAgentConversation(null);
+      setIsAgentConversationLoading(false);
+      setAgentContextSelections([]);
       setIsCreateProjectFormOpen(false);
       setProjectNameDraft('');
 
@@ -462,6 +533,7 @@ function App(): JSX.Element {
     await ensureSimpleModeExpanded();
     setSettingsShortcutDraft(settings.hotkey.toggleWindowShortcut);
     setSettingsLayoutModeDraft(settings.layout.mode);
+    setAgentProviderDraft(agentSettings.provider);
     setAgentBaseUrlDraft(agentSettings.baseUrl);
     setAgentModelDraft(agentSettings.model);
     setAgentApiKeyDraft('');
@@ -477,6 +549,7 @@ function App(): JSX.Element {
     setSettingsDialogError(null);
     setSettingsShortcutDraft(settings.hotkey.toggleWindowShortcut);
     setSettingsLayoutModeDraft(settings.layout.mode);
+    setAgentProviderDraft(agentSettings.provider);
     setAgentBaseUrlDraft(agentSettings.baseUrl);
     setAgentModelDraft(agentSettings.model);
     setAgentApiKeyDraft('');
@@ -515,6 +588,7 @@ function App(): JSX.Element {
         })
       );
       const nextAgentSettings = await projectDocs.updateAgentSettings({
+        provider: agentProviderDraft,
         baseUrl: agentBaseUrlDraft,
         model: agentModelDraft,
         apiKey: agentApiKeyDraft || undefined
@@ -534,25 +608,260 @@ function App(): JSX.Element {
 
   function applyAgentSettings(nextSettings: AgentSettings): void {
     setAgentSettings(nextSettings);
+    setAgentProviderDraft(nextSettings.provider);
     setAgentBaseUrlDraft(nextSettings.baseUrl);
     setAgentModelDraft(nextSettings.model);
     setAgentApiKeyDraft('');
   }
 
-  async function askAgent(
-    scope: AgentScope,
-    question: string,
-    history: AgentChatMessage[]
-  ): Promise<AgentAnswer> {
-    if (!activeProject) {
-      throw new Error('请先打开一个项目');
+  function beginAgentWorkspaceRequest(projectId: string): AgentWorkspaceRequestToken {
+    agentWorkspaceRequestEpochRef.current += 1;
+    return {
+      projectId,
+      epoch: agentWorkspaceRequestEpochRef.current
+    };
+  }
+
+  function isCurrentAgentWorkspaceRequest(request: AgentWorkspaceRequestToken): boolean {
+    return isAgentWorkspaceRequestCurrent(
+      request,
+      activeProjectIdRef.current,
+      agentWorkspaceRequestEpochRef.current
+    );
+  }
+
+  async function loadAgentWorkspace(
+    projectId: string,
+    preferredConversationId?: string,
+    request: AgentWorkspaceRequestToken = beginAgentWorkspaceRequest(projectId)
+  ): Promise<void> {
+    setIsAgentConversationLoading(true);
+    try {
+      const conversations = await projectDocs.listAgentConversations(projectId);
+      if (!isCurrentAgentWorkspaceRequest(request)) return;
+      const conversationId = preferredConversationId && conversations.some((item) => item.id === preferredConversationId)
+        ? preferredConversationId
+        : conversations[0]?.id;
+      const conversation = conversationId
+        ? await projectDocs.getAgentConversation(projectId, conversationId)
+        : null;
+      if (!isCurrentAgentWorkspaceRequest(request)) return;
+      setAgentConversations(conversations);
+      setActiveAgentConversation(conversation);
+      if (conversation) {
+        activeAgentConversationIdsRef.current.set(projectId, conversation.id);
+        setAgentContextSelections(conversation.contextSelections);
+      } else {
+        activeAgentConversationIdsRef.current.delete(projectId);
+        setAgentContextSelections([]);
+      }
+    } catch (error) {
+      if (isCurrentAgentWorkspaceRequest(request)) showError(error);
+    } finally {
+      if (isCurrentAgentWorkspaceRequest(request)) setIsAgentConversationLoading(false);
     }
-    return projectDocs.askAgent({
-      projectId: activeProject.project.id,
-      scope,
-      question,
-      history
-    });
+  }
+
+  async function refreshRunningAgentConversation(
+    projectId: string,
+    conversationId: string,
+    request: AgentWorkspaceRequestToken
+  ): Promise<void> {
+    try {
+      const [conversation, conversations] = await Promise.all([
+        projectDocs.getAgentConversation(projectId, conversationId),
+        projectDocs.listAgentConversations(projectId)
+      ]);
+      if (!isCurrentAgentWorkspaceRequest(request)) return;
+      setAgentConversations(conversations);
+      setActiveAgentConversation((current) => current?.id === conversationId ? conversation : current);
+    } catch (error) {
+      if (isCurrentAgentWorkspaceRequest(request)) showError(error);
+    }
+  }
+
+  async function refreshAgentConversations(): Promise<void> {
+    if (!activeProject) return;
+    await loadAgentWorkspace(activeProject.project.id, activeAgentConversation?.id);
+  }
+
+  async function createAgentConversation(): Promise<void> {
+    await createAgentConversationForCurrentContext();
+  }
+
+  async function createAgentConversationForCurrentContext(
+    existingRequest?: AgentWorkspaceRequestToken
+  ): Promise<AgentConversation> {
+    if (!activeProject) throw new Error('请先打开一个项目');
+    const projectId = activeProject.project.id;
+    const request = existingRequest ?? beginAgentWorkspaceRequest(projectId);
+    setIsAgentConversationLoading(true);
+    try {
+      const conversation = await projectDocs.createAgentConversation({
+        projectId,
+        contextSelections: agentContextSelections
+      });
+      const conversations = await projectDocs.listAgentConversations(projectId);
+      if (isCurrentAgentWorkspaceRequest(request)) {
+        activeAgentConversationIdsRef.current.set(projectId, conversation.id);
+        setActiveAgentConversation(conversation);
+        setAgentConversations(conversations);
+      }
+      return conversation;
+    } finally {
+      if (isCurrentAgentWorkspaceRequest(request)) setIsAgentConversationLoading(false);
+    }
+  }
+
+  async function selectAgentConversation(conversationId: string): Promise<void> {
+    if (!activeProject) return;
+    const projectId = activeProject.project.id;
+    const request = beginAgentWorkspaceRequest(projectId);
+    setIsAgentConversationLoading(true);
+    try {
+      const conversation = await projectDocs.getAgentConversation(projectId, conversationId);
+      if (!isCurrentAgentWorkspaceRequest(request)) return;
+      activeAgentConversationIdsRef.current.set(projectId, conversation.id);
+      setActiveAgentConversation(conversation);
+      setAgentContextSelections(conversation.contextSelections);
+    } finally {
+      if (isCurrentAgentWorkspaceRequest(request)) setIsAgentConversationLoading(false);
+    }
+  }
+
+  async function renameAgentConversation(conversationId: string, title: string): Promise<void> {
+    if (!activeProject) return;
+    const projectId = activeProject.project.id;
+    const request = beginAgentWorkspaceRequest(projectId);
+    const conversation = await projectDocs.renameAgentConversation({ projectId, conversationId, title });
+    const conversations = await projectDocs.listAgentConversations(projectId);
+    if (!isCurrentAgentWorkspaceRequest(request)) return;
+    setActiveAgentConversation((current) => current?.id === conversationId ? conversation : current);
+    setAgentConversations(conversations);
+  }
+
+  async function deleteAgentConversation(conversationId: string): Promise<void> {
+    if (!activeProject) return;
+    const projectId = activeProject.project.id;
+    const request = beginAgentWorkspaceRequest(projectId);
+    await projectDocs.deleteAgentConversation({ projectId, conversationId });
+    if (!isCurrentAgentWorkspaceRequest(request)) return;
+    if (activeAgentConversationIdsRef.current.get(projectId) === conversationId) {
+      activeAgentConversationIdsRef.current.delete(projectId);
+      setActiveAgentConversation(null);
+    }
+    await loadAgentWorkspace(projectId, activeAgentConversationIdsRef.current.get(projectId), request);
+  }
+
+  async function sendAgentConversationQuestion(question: string): Promise<void> {
+    if (!activeProject) throw new Error('请先打开一个项目');
+    const projectId = activeProject.project.id;
+    const request = beginAgentWorkspaceRequest(projectId);
+    let conversation = activeAgentConversation;
+    if (!conversation || !sameAgentContextSelections(conversation.contextSelections, agentContextSelections)) {
+      conversation = await createAgentConversationForCurrentContext(request);
+    }
+
+    const createdAt = new Date().toISOString();
+    const optimisticMessages: AgentConversationMessage[] = [
+      ...conversation.messages,
+      {
+        id: `local-user-${Date.now()}`,
+        role: 'user',
+        content: question,
+        createdAt,
+        status: 'completed'
+      },
+      {
+        id: `local-assistant-${Date.now()}`,
+        role: 'assistant',
+        content: '',
+        createdAt,
+        status: 'pending',
+        steps: []
+      }
+    ];
+    if (isCurrentAgentWorkspaceRequest(request)) {
+      setActiveAgentConversation({
+        ...conversation,
+        status: 'running',
+        messageCount: optimisticMessages.length,
+        updatedAt: createdAt,
+        messages: optimisticMessages
+      });
+    }
+
+    try {
+      const completed = await projectDocs.sendAgentConversationMessage({
+        projectId,
+        conversationId: conversation.id,
+        question
+      });
+      const conversations = await projectDocs.listAgentConversations(projectId);
+      if (isCurrentAgentWorkspaceRequest(request)) {
+        setActiveAgentConversation((current) => current?.id === completed.id ? completed : current);
+        setAgentConversations(conversations);
+      }
+    } catch (error) {
+      if (isCurrentAgentWorkspaceRequest(request)) {
+        await refreshRunningAgentConversation(projectId, conversation.id, request);
+      }
+      throw error;
+    }
+  }
+
+  async function cancelAgentConversationRun(): Promise<void> {
+    if (!activeProject || !activeAgentConversation) return;
+    const projectId = activeProject.project.id;
+    const request = beginAgentWorkspaceRequest(projectId);
+    setIsAgentConversationLoading(true);
+    try {
+      const conversation = await projectDocs.cancelAgentConversationRun({
+        projectId,
+        conversationId: activeAgentConversation.id
+      });
+      const conversations = await projectDocs.listAgentConversations(projectId);
+      if (isCurrentAgentWorkspaceRequest(request)) {
+        setActiveAgentConversation(conversation);
+        setAgentConversations(conversations);
+      }
+    } finally {
+      if (isCurrentAgentWorkspaceRequest(request)) setIsAgentConversationLoading(false);
+    }
+  }
+
+  function addAgentContext(selection: AgentContextSelection): void {
+    const alreadySelected = agentContextSelections.some(
+      (candidate) => candidate.kind === selection.kind && candidate.id === selection.id
+    );
+    if (!alreadySelected) {
+      setAgentContextSelections((current) => [...current, selection].sort((left, right) =>
+        `${left.kind}:${left.id}`.localeCompare(`${right.kind}:${right.id}`)
+      ));
+      clearActiveAgentConversationForContextChange();
+    }
+    setIsAgentPanelOpen(true);
+    setInspectorOpen(false);
+  }
+
+  function removeAgentContext(selection: AgentContextSelection): void {
+    setAgentContextSelections((current) =>
+      current.filter((candidate) => candidate.kind !== selection.kind || candidate.id !== selection.id)
+    );
+    clearActiveAgentConversationForContextChange();
+  }
+
+  function resetAgentContext(): void {
+    setAgentContextSelections([]);
+    clearActiveAgentConversationForContextChange();
+  }
+
+  function clearActiveAgentConversationForContextChange(): void {
+    const projectId = activeProject?.project.id;
+    if (projectId) activeAgentConversationIdsRef.current.delete(projectId);
+    agentWorkspaceRequestEpochRef.current += 1;
+    setIsAgentConversationLoading(false);
+    setActiveAgentConversation(null);
   }
 
   async function persistSidebarWidth(width: number): Promise<void> {
@@ -643,6 +952,12 @@ function App(): JSX.Element {
   async function openProject(projectId: string): Promise<void> {
     try {
       const details = await projectDocs.openProject(projectId);
+      if (activeProjectIdRef.current !== details.project.id) {
+        agentWorkspaceRequestEpochRef.current += 1;
+        setAgentConversations([]);
+        setActiveAgentConversation(null);
+        setIsAgentConversationLoading(false);
+      }
       setActiveProject(details);
       setProjectListReturnProjectId(null);
       setIsProjectListOpen(false);
@@ -651,6 +966,7 @@ function App(): JSX.Element {
       setSelectedDocumentId(null);
       setSelectedDocumentPreview(null);
       setOpenDocumentTabIds([]);
+      setAgentContextSelections([]);
       setExpandedDirectoryIds(defaultExpandedDirectoryIds(details));
       setRecentlyAddedTreeItems(null);
       setSearchQuery('');
@@ -675,9 +991,13 @@ function App(): JSX.Element {
 
   function applyProjectDetails(details: ProjectDetails): void {
     const documentIds = new Set<string>(details.documents.map((document) => document.id));
+    const directoryIds = new Set<string>(details.treeNodes.map((node) => node.id));
     setActiveProject(details);
     setOpenDocumentTabIds((current) => current.filter((documentId) => documentIds.has(documentId)));
     setExpandedDirectoryIds((current) => keepExistingExpandedDirectories(current, details));
+    setAgentContextSelections((current) => current.filter((selection) =>
+      selection.kind === 'directory' ? directoryIds.has(selection.id) : documentIds.has(selection.id)
+    ));
     if (selectedDirectoryId && !details.treeNodes.some((node) => node.id === selectedDirectoryId)) {
       setSelectedDirectoryId(details.treeNodes[0]?.id ?? null);
     }
@@ -689,6 +1009,7 @@ function App(): JSX.Element {
 
   async function openProjectList(): Promise<void> {
     await ensureSimpleModeExpanded();
+    setIsAgentPanelOpen(false);
     setProjectListReturnProjectId(activeProject?.project.id ?? settings.lastProjectId);
     setIsProjectListOpen(true);
   }
@@ -1420,6 +1741,15 @@ function App(): JSX.Element {
     return activeProject?.documents.find((document) => document.id === selectedDocumentId) ?? null;
   }, [activeProject, selectedDocumentId]);
 
+  const agentContextDirectoryIds = useMemo(
+    () => new Set(agentContextSelections.filter((selection) => selection.kind === 'directory').map((selection) => selection.id)),
+    [agentContextSelections]
+  );
+  const agentContextDocumentIds = useMemo(
+    () => new Set(agentContextSelections.filter((selection) => selection.kind === 'document').map((selection) => selection.id)),
+    [agentContextSelections]
+  );
+
   const openDocumentTabs = useMemo(() => {
     if (!activeProject) {
       return [];
@@ -1496,6 +1826,7 @@ function App(): JSX.Element {
         shortcutDraft={settingsShortcutDraft}
         layoutModeDraft={settingsLayoutModeDraft}
         agentSettings={agentSettings}
+        agentProviderDraft={agentProviderDraft}
         agentBaseUrlDraft={agentBaseUrlDraft}
         agentModelDraft={agentModelDraft}
         agentApiKeyDraft={agentApiKeyDraft}
@@ -1508,6 +1839,14 @@ function App(): JSX.Element {
         onLayoutModeChange={(value) => {
           setSettingsLayoutModeDraft(value);
           setSettingsDialogError(null);
+        }}
+        onAgentProviderChange={(provider) => {
+          const preset = AGENT_PROVIDER_PRESETS[provider];
+          setAgentProviderDraft(provider);
+          if (provider !== 'custom') {
+            setAgentBaseUrlDraft(preset.baseUrl);
+            setAgentModelDraft(preset.model);
+          }
         }}
         onAgentBaseUrlChange={setAgentBaseUrlDraft}
         onAgentModelChange={setAgentModelDraft}
@@ -1614,6 +1953,19 @@ function App(): JSX.Element {
               <Share2 size={18} />
             </button>
             <button
+              className={isAgentPanelOpen ? 'rail-button active' : 'rail-button'}
+              type="button"
+              title={isAgentPanelOpen ? '返回文档' : '智能问答'}
+              aria-label={isAgentPanelOpen ? '返回文档' : '智能问答'}
+              aria-pressed={isAgentPanelOpen}
+              onClick={() => {
+                setIsProjectListOpen(false);
+                setIsAgentPanelOpen((open) => !open);
+              }}
+            >
+              <Bot size={18} />
+            </button>
+            <button
               className="rail-button"
               type="button"
               title="设置"
@@ -1631,7 +1983,28 @@ function App(): JSX.Element {
           <div className="info-banner" role="status">当前是浏览器演示模式：按钮可交互，但本地文件复制和资源管理器打开只在 Electron 客户端中生效。</div>
         )}
         <div className="simple-mode-tree">
-          {isProjectListOpen ? (
+          {isAgentPanelOpen ? (
+            <AgentPanel
+              projectDetails={activeProject}
+              contextSelections={agentContextSelections}
+              settings={agentSettings}
+              conversations={agentConversations}
+              activeConversation={activeAgentConversation}
+              isLoading={isAgentConversationLoading}
+              onClose={() => setIsAgentPanelOpen(false)}
+              onOpenSettings={openSettingsDialog}
+              onRemoveContext={removeAgentContext}
+              onResetContext={resetAgentContext}
+              onOpenDocument={openDocument}
+              onCreateConversation={createAgentConversation}
+              onSelectConversation={selectAgentConversation}
+              onRenameConversation={renameAgentConversation}
+              onDeleteConversation={deleteAgentConversation}
+              onSend={sendAgentConversationQuestion}
+              onCancel={cancelAgentConversationRun}
+              onRefresh={refreshAgentConversations}
+            />
+          ) : isProjectListOpen ? (
             <ProjectSelection
               surface="panel"
               projects={projects}
@@ -1675,6 +2048,8 @@ function App(): JSX.Element {
                 searchCollapsedDirectoryIds={searchCollapsedDirectoryIds}
                 selectedDirectoryId={selectedDirectoryId}
                 selectedDocumentId={selectedDocumentId}
+                agentContextDirectoryIds={agentContextDirectoryIds}
+                agentContextDocumentIds={agentContextDocumentIds}
                 expandedDirectoryIds={expandedDirectoryIds}
                 dropTargetDirectoryId={dropTargetDirectoryId}
                 draggedDocumentId={draggedDocumentId}
@@ -1722,6 +2097,9 @@ function App(): JSX.Element {
         {contextMenu && (
           <ContextMenu
             state={contextMenu}
+            agentContextSelections={agentContextSelections}
+            onAddAgentContext={addAgentContext}
+            onResetAgentContext={resetAgentContext}
             onCreateRootDirectory={createRootDirectory}
             onCreateDirectory={createDirectory}
             onAddLocalDirectory={addLocalDirectory}
@@ -1835,6 +2213,8 @@ function App(): JSX.Element {
                 documents={activeProject.documents}
                 selectedDirectoryId={selectedDirectoryId}
                 selectedDocumentId={selectedDocumentId}
+                agentContextDirectoryIds={agentContextDirectoryIds}
+                agentContextDocumentIds={agentContextDocumentIds}
                 expandedDirectoryIds={expandedDirectoryIds}
                 dropTargetDirectoryId={dropTargetDirectoryId}
                 draggedDocumentId={draggedDocumentId}
@@ -1981,7 +2361,7 @@ function App(): JSX.Element {
           )}
         </section>
 
-        {inspectorOpen && (
+        {inspectorOpen && !isAgentPanelOpen && (
           <aside id={INSPECTOR_PANEL_ID} className="inspector">
             <div className="panel-title-row">
               <div className="inspector-title">信息栏</div>
@@ -2023,12 +2403,24 @@ function App(): JSX.Element {
         )}
         {isAgentPanelOpen && (
           <AgentPanel
-            selectedDirectory={selectedDirectory}
-            selectedDocument={selectedDocument}
-            isConfigured={agentSettings.apiKeyConfigured}
+            projectDetails={activeProject}
+            contextSelections={agentContextSelections}
+            settings={agentSettings}
+            conversations={agentConversations}
+            activeConversation={activeAgentConversation}
+            isLoading={isAgentConversationLoading}
             onClose={() => setIsAgentPanelOpen(false)}
             onOpenSettings={openSettingsDialog}
-            onAsk={askAgent}
+            onRemoveContext={removeAgentContext}
+            onResetContext={resetAgentContext}
+            onOpenDocument={openDocument}
+            onCreateConversation={createAgentConversation}
+            onSelectConversation={selectAgentConversation}
+            onRenameConversation={renameAgentConversation}
+            onDeleteConversation={deleteAgentConversation}
+            onSend={sendAgentConversationQuestion}
+            onCancel={cancelAgentConversationRun}
+            onRefresh={refreshAgentConversations}
           />
         )}
         <aside className="right-rail" aria-label="右侧面板">
@@ -2038,7 +2430,13 @@ function App(): JSX.Element {
             title={isAgentPanelOpen ? '关闭智能问答' : '打开智能问答'}
             aria-label={isAgentPanelOpen ? '关闭智能问答' : '打开智能问答'}
             aria-pressed={isAgentPanelOpen}
-            onClick={() => setIsAgentPanelOpen((open) => !open)}
+            onClick={() => {
+              setIsAgentPanelOpen((open) => {
+                const nextOpen = !open;
+                if (nextOpen) setInspectorOpen(false);
+                return nextOpen;
+              });
+            }}
           >
             <Bot size={18} />
           </button>
@@ -2063,7 +2461,14 @@ function App(): JSX.Element {
             aria-pressed={inspectorOpen}
             aria-expanded={inspectorOpen}
             aria-controls={INSPECTOR_PANEL_ID}
-            onClick={() => setInspectorPanelOpen(!inspectorOpen)}
+            onClick={() => {
+              if (isAgentPanelOpen) {
+                setIsAgentPanelOpen(false);
+                setInspectorPanelOpen(true);
+                return;
+              }
+              setInspectorPanelOpen(!inspectorOpen);
+            }}
           >
             <Clock size={18} />
           </button>
@@ -2073,6 +2478,9 @@ function App(): JSX.Element {
       {contextMenu && activeProject && (
         <ContextMenu
           state={contextMenu}
+          agentContextSelections={agentContextSelections}
+          onAddAgentContext={addAgentContext}
+          onResetAgentContext={resetAgentContext}
           onCreateRootDirectory={createRootDirectory}
           onCreateDirectory={createDirectory}
           onAddLocalDirectory={addLocalDirectory}
@@ -2436,6 +2844,7 @@ function SettingsDialog(props: {
   shortcutDraft: string;
   layoutModeDraft: AppLayoutMode;
   agentSettings: AgentSettings;
+  agentProviderDraft: AgentProviderType;
   agentBaseUrlDraft: string;
   agentModelDraft: string;
   agentApiKeyDraft: string;
@@ -2443,6 +2852,7 @@ function SettingsDialog(props: {
   isSubmitting: boolean;
   onShortcutChange: (value: string) => void;
   onLayoutModeChange: (value: AppLayoutMode) => void;
+  onAgentProviderChange: (value: AgentProviderType) => void;
   onAgentBaseUrlChange: (value: string) => void;
   onAgentModelChange: (value: string) => void;
   onAgentApiKeyChange: (value: string) => void;
@@ -2590,7 +3000,25 @@ function SettingsDialog(props: {
         <section className="settings-section">
           <div className="settings-section-title">智能问答 API</div>
           <div className="settings-section-description">
-            支持 OpenAI-compatible 的 Chat Completions 接口。API 密钥由系统加密保存，不会暴露给页面。
+            支持 OpenAI、DeepSeek、Kimi 和自定义 OpenAI-compatible 接口。API 密钥由系统加密保存，不会暴露给页面。
+          </div>
+          <div className="settings-provider-grid" role="radiogroup" aria-label="模型供应商">
+            {(Object.keys(AGENT_PROVIDER_PRESETS) as AgentProviderType[]).map((provider) => {
+              const preset = AGENT_PROVIDER_PRESETS[provider];
+              return (
+                <button
+                  className={props.agentProviderDraft === provider ? 'settings-provider active' : 'settings-provider'}
+                  type="button"
+                  role="radio"
+                  aria-checked={props.agentProviderDraft === provider}
+                  disabled={props.isSubmitting}
+                  key={provider}
+                  onClick={() => props.onAgentProviderChange(provider)}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
           </div>
           <label className="dialog-field">
             <span>API 地址</span>
@@ -2733,6 +3161,8 @@ function DirectoryTree(props: {
   searchCollapsedDirectoryIds?: Set<string>;
   selectedDirectoryId: string | null;
   selectedDocumentId: string | null;
+  agentContextDirectoryIds: ReadonlySet<string>;
+  agentContextDocumentIds: ReadonlySet<string>;
   expandedDirectoryIds: Set<string>;
   dropTargetDirectoryId: string | null;
   draggedDocumentId: string | null;
@@ -2797,6 +3227,8 @@ function DirectoryNodeView(props: {
   searchQuery?: string;
   selectedDirectoryId: string | null;
   selectedDocumentId: string | null;
+  agentContextDirectoryIds: ReadonlySet<string>;
+  agentContextDocumentIds: ReadonlySet<string>;
   expandedDirectoryIds: Set<string>;
   dropTargetDirectoryId: string | null;
   draggedDocumentId: string | null;
@@ -2822,6 +3254,7 @@ function DirectoryNodeView(props: {
     .filter((document) => document.directoryId === props.node.id)
     .sort(compareTreeDocuments);
   const isSelected = props.selectedDirectoryId === props.node.id;
+  const isInAgentContext = props.agentContextDirectoryIds.has(props.node.id);
   const isRecentlyAdded = props.recentlyAddedDirectoryIds.has(props.node.id);
   const isDropTarget = props.dropTargetDirectoryId === props.node.id;
   const draggedDocument = props.draggedDocumentId
@@ -2837,6 +3270,7 @@ function DirectoryNodeView(props: {
     'tree-item-control',
     props.level === 0 ? 'tree-root' : null,
     isSelected ? 'selected' : null,
+    isInAgentContext ? 'agent-context' : null,
     isRecentlyAdded ? 'recently-added' : null,
     isDropTarget && isWritableDropTarget ? 'drop-target' : null,
     isDropTarget && !isWritableDropTarget ? 'drop-blocked' : null
@@ -2911,6 +3345,7 @@ function DirectoryNodeView(props: {
         </span>
         {isExpanded ? <FolderOpen size={15} /> : <Folder size={15} />}
         <span className="tree-item-label">{props.node.name}</span>
+        {isInAgentContext && <span className="tree-agent-badge" title="已添加到智能问答上下文">AI</span>}
         {isRecentlyAdded && <span className="tree-new-badge">新</span>}
       </button>
       {isExpanded && (
@@ -2920,11 +3355,13 @@ function DirectoryNodeView(props: {
           ))}
           {documents.map((document) => {
             const isDocumentSelected = props.selectedDocumentId === document.id;
+            const isDocumentInAgentContext = props.agentContextDocumentIds.has(document.id);
             const isDocumentRecentlyAdded = props.recentlyAddedDocumentIds.has(document.id);
             const documentClassName = [
               'tree-document',
               'tree-item-control',
               isDocumentSelected ? 'selected' : null,
+              isDocumentInAgentContext ? 'agent-context' : null,
               isDocumentRecentlyAdded ? 'recently-added' : null
             ]
               .filter(Boolean)
@@ -2952,6 +3389,7 @@ function DirectoryNodeView(props: {
                 <span className="tree-item-spacer" aria-hidden="true" />
                 <FileText size={14} />
                 <span className="tree-item-label">{documentDisplayName(document)}</span>
+                {isDocumentInAgentContext && <span className="tree-agent-badge" title="已添加到智能问答上下文">AI</span>}
                 {isDocumentRecentlyAdded && <span className="tree-new-badge">新</span>}
               </button>
             );
@@ -3583,7 +4021,12 @@ function MarkdownPreview(props: { preview: DocumentPreview }): JSX.Element {
       </div>
       {markdownPreviewMode === 'reading' ? (
         <article className="markdown-body">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={{ a: NonNavigatingMarkdownLink }}
+          >
+            {content}
+          </ReactMarkdown>
         </article>
       ) : (
         <pre className="text-preview markdown-source">{content}</pre>
@@ -3837,6 +4280,9 @@ function DocumentMeta(props: { document: DocumentItem }): JSX.Element {
 
 function ContextMenu(props: {
   state: ContextMenuState;
+  agentContextSelections: AgentContextSelection[];
+  onAddAgentContext: (selection: AgentContextSelection) => void;
+  onResetAgentContext: () => void;
   onCreateRootDirectory: () => Promise<void>;
   onCreateDirectory: (directoryId: string) => Promise<void>;
   onAddLocalDirectory: (directoryId: string) => Promise<void>;
@@ -3908,12 +4354,22 @@ function ContextMenu(props: {
           <FolderPlus size={14} />
           新建根目录
         </button>
+        <button type="button" role="menuitem" onClick={() => {
+          props.onCloseMenu();
+          props.onResetAgentContext();
+        }}>
+          <Bot size={14} />
+          使用整个项目作为上下文
+        </button>
       </div>
     );
   }
 
   if (props.state.type === 'directory') {
     const directoryId = props.state.id;
+    const isInAgentContext = props.agentContextSelections.some(
+      (selection) => selection.kind === 'directory' && selection.id === directoryId
+    );
     const submenuPlacement = getContextSubmenuPlacement(props.state.x);
     return (
       <div
@@ -3925,6 +4381,18 @@ function ContextMenu(props: {
         onClick={(event) => event.stopPropagation()}
         onKeyDown={handleMenuKeyDown}
       >
+        <button
+          type="button"
+          role="menuitem"
+          disabled={isInAgentContext}
+          onClick={() => {
+            props.onCloseMenu();
+            props.onAddAgentContext({ kind: 'directory', id: directoryId });
+          }}
+        >
+          <Bot size={14} />
+          {isInAgentContext ? '已添加到上下文' : '添加到上下文'}
+        </button>
         <div
           className="context-menu-row has-submenu"
           role="menuitem"
@@ -3979,6 +4447,9 @@ function ContextMenu(props: {
   }
 
   const documentId = props.state.id;
+  const isInAgentContext = props.agentContextSelections.some(
+    (selection) => selection.kind === 'document' && selection.id === documentId
+  );
   return (
     <div
       className="context-menu"
@@ -3989,6 +4460,18 @@ function ContextMenu(props: {
       onClick={(event) => event.stopPropagation()}
       onKeyDown={handleMenuKeyDown}
     >
+      <button
+        type="button"
+        role="menuitem"
+        disabled={isInAgentContext}
+        onClick={() => {
+          props.onCloseMenu();
+          props.onAddAgentContext({ kind: 'document', id: documentId });
+        }}
+      >
+        <Bot size={14} />
+        {isInAgentContext ? '已添加到上下文' : '添加到上下文'}
+      </button>
       <button type="button" role="menuitem" onClick={() => runMenuAction(() => props.onOpenDocument(documentId))}>
         打开
       </button>
@@ -4495,9 +4978,25 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-);
+function sameAgentContextSelections(
+  left: AgentContextSelection[],
+  right: AgentContextSelection[]
+): boolean {
+  if (left.length !== right.length) return false;
+  const normalize = (selections: AgentContextSelection[]): string[] => selections
+    .map((selection) => `${selection.kind}:${selection.id}`)
+    .sort((first, second) => first.localeCompare(second));
+  const normalizedLeft = normalize(left);
+  const normalizedRight = normalize(right);
+  return normalizedLeft.every((value, index) => value === normalizedRight[index]);
+}
+
+const rootElement = typeof document === 'undefined' ? null : document.getElementById('root');
+if (rootElement) {
+  createRoot(rootElement).render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>
+  );
+}
 

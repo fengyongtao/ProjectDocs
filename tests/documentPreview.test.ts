@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, test } from 'vitest';
@@ -55,6 +55,52 @@ describe('createDocumentPreview', () => {
       content: '# Notes\n\nBody',
       mimeType: 'text/markdown'
     });
+  });
+
+  test.each(['../outside.md', '..\\outside.md'])(
+    'rejects a tampered project-relative path that escapes the project root: %s',
+    async (projectRelativePath) => {
+      const sandboxPath = await mkdtemp(join(tmpdir(), 'project-docs-preview-boundary-'));
+      const projectPath = join(sandboxPath, 'project');
+      await mkdir(projectPath, { recursive: true });
+      await writeFile(join(sandboxPath, 'outside.md'), '# outside project secret', 'utf-8');
+      const details = createProjectDetails(projectPath);
+      const document = createDocument({
+        storageType: 'MarkdownFile',
+        projectRelativePath
+      });
+
+      try {
+        await expect(createDocumentPreview(details, document)).rejects.toThrow(
+          '项目文档路径必须位于项目目录内'
+        );
+      } finally {
+        await rm(sandboxPath, { recursive: true, force: true });
+      }
+    }
+  );
+
+  test('rejects a local text file whose directory link resolves outside the project root', async () => {
+    const sandboxPath = await mkdtemp(join(tmpdir(), 'project-docs-preview-link-boundary-'));
+    const projectPath = join(sandboxPath, 'project');
+    const outsidePath = join(sandboxPath, 'outside');
+    await mkdir(projectPath, { recursive: true });
+    await mkdir(outsidePath, { recursive: true });
+    await writeFile(join(outsidePath, 'secret.md'), '# linked outside secret', 'utf-8');
+    await symlink(outsidePath, join(projectPath, 'linked'), 'junction');
+    const details = createProjectDetails(projectPath);
+    const document = createDocument({
+      storageType: 'MarkdownFile',
+      projectRelativePath: 'linked/secret.md'
+    });
+
+    try {
+      await expect(createDocumentPreview(details, document)).rejects.toThrow(
+        '项目文档路径必须位于项目目录内'
+      );
+    } finally {
+      await rm(sandboxPath, { recursive: true, force: true });
+    }
   });
 
   test('reads linked remote markdown documents from their original path', async () => {

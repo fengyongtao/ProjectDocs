@@ -7,16 +7,20 @@ import type {
   Rectangle,
   WindowOpenHandlerResponse
 } from 'electron';
+import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppSettingsStore } from './services/appSettingsStore';
 import { AgentSettingsStore } from './services/agentSettingsStore';
+import { AgentConversationStore } from './services/agentConversationStore';
+import { AgentConversationService } from './services/agentConversationService';
 import { createDocumentPreview } from './services/documentPreview';
 import { sanitizeHotkeySettings } from './services/hotkeySettings';
 import { ProjectFileStore } from './services/projectFileStore';
 import { createProjectSharePackage } from './services/projectSharePackage';
-import { askProjectAgent } from './services/projectAgent';
+import { askProjectAgent, selectAgentContextDocuments } from './services/projectAgent';
+import { readOnlineDocumentText } from './services/onlineDocumentReader';
 import {
   createSimpleModeDockWindowOptions,
   getSimpleModeDockBounds,
@@ -30,17 +34,23 @@ import {
   shouldOpenOnlineDocumentAuthWindow,
   shouldUseOnlineDocumentNativeView
 } from '../shared/onlinePreview';
+import { AGENT_PROVIDER_PRESETS } from '../shared/agentProviders';
 import type {
   AddOnlineDocumentInput,
   AddRemoteDirectoryInput,
   AskAgentInput,
   AppLayoutSettings,
+  CancelAgentConversationRunInput,
+  CreateAgentConversationInput,
   CreateDirectoryInput,
+  DeleteAgentConversationInput,
   HotkeySettings,
   OnlineDocumentAuthEvent,
   OnlineDocumentViewBounds,
   RenameDirectoryInput,
   RenameDocumentInput,
+  RenameAgentConversationInput,
+  SendAgentConversationMessageInput,
   MoveDocumentInput,
   SimpleModeDockAction,
   SimpleModeDockMoveDelta,
@@ -59,6 +69,7 @@ type SimpleModeDockOptions = {
 const projectStore = new ProjectFileStore();
 let settingsStore: AppSettingsStore;
 let agentSettingsStore: AgentSettingsStore;
+let agentConversationService: AgentConversationService;
 let mainWindow: BrowserWindow | null = null;
 let simpleModeDockWindow: BrowserWindow | null = null;
 let appTray: Tray | null = null;
@@ -71,6 +82,7 @@ let onlineDocumentViewLoadedTargetUrl: string | null = null;
 let onlineDocumentViewVisibleRequested = false;
 let onlineDocumentViewIsNavigating = false;
 let onlineDocumentViewNavigationVersion = 0;
+const allowedAgentOnlineOriginsByConversation = new Map<string, Map<string, Set<string>>>();
 const SIMPLE_MODE_DOCK_DELAY_MS = 450;
 const SIMPLE_MODE_DOCUMENT_OPEN_DOCK_SUPPRESSION_MS = 3000;
 const SIMPLE_MODE_MINIMIZE_DOCK_FOCUS_SUPPRESSION_MS = 1200;
@@ -146,6 +158,61 @@ function destroyAppTray(): void {
 
   appTray.destroy();
   appTray = null;
+}
+
+async function authorizeAgentOnlineOrigin(
+  projectId: string,
+  conversationId: string,
+  origin: string,
+  providerId: string,
+  providerBaseUrl: string,
+  providerLabel: string,
+  parentWindow: BrowserWindow | null,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (signal?.aborted) {
+    throw new Error('智能问答已取消');
+  }
+  const conversationKey = JSON.stringify([projectId, conversationId]);
+  const providerKey = JSON.stringify([providerId, providerBaseUrl]);
+  const allowedOrigins = allowedAgentOnlineOriginsByConversation.get(conversationKey)?.get(providerKey);
+  if (allowedOrigins?.has(origin)) {
+    return true;
+  }
+
+  const options: Electron.MessageBoxOptions = {
+    type: 'question',
+    title: '允许读取在线文档',
+    message: `允许 ProjectDocs 读取 ${origin} 中当前账号有权访问的页面正文吗？`,
+    detail: `本授权仅对当前问答会话、${providerLabel} 和该站点来源生效。读取到的正文会与本地项目内容一起发送到 ${providerLabel}。不会读取密码、Cookie、令牌、隐藏表单、跨域 iframe 或关联页面。`,
+    buttons: ['暂不读取', '允许本次会话读取'],
+    defaultId: 1,
+    cancelId: 0,
+    noLink: true
+  };
+  const result = parentWindow
+    ? await dialog.showMessageBox(parentWindow, options)
+    : await dialog.showMessageBox(options);
+  if (signal?.aborted) {
+    throw new Error('智能问答已取消');
+  }
+  if (result.response !== 1) {
+    return false;
+  }
+  let providerOrigins = allowedAgentOnlineOriginsByConversation.get(conversationKey)?.get(providerKey);
+  if (!providerOrigins) {
+    providerOrigins = new Set<string>();
+    const providerAuthorizations = allowedAgentOnlineOriginsByConversation.get(conversationKey)
+      ?? new Map<string, Set<string>>();
+    providerAuthorizations.set(providerKey, providerOrigins);
+    allowedAgentOnlineOriginsByConversation.set(conversationKey, providerAuthorizations);
+  }
+  providerOrigins.add(origin);
+  return true;
+}
+
+function clearAgentOnlineAuthorizations(projectId: string, conversationId: string): void {
+  allowedAgentOnlineOriginsByConversation.delete(JSON.stringify([projectId, conversationId]));
 }
 
 function quitFromTray(): void {
@@ -329,6 +396,12 @@ function emitSimpleModeDockSnapshot(): void {
 function isMainWindowSender(event: Electron.IpcMainInvokeEvent): boolean {
   const senderWindow = BrowserWindow.fromWebContents(event.sender);
   return Boolean(mainWindow && !mainWindow.isDestroyed() && senderWindow === mainWindow);
+}
+
+function assertMainWindowAgentRequest(event: Electron.IpcMainInvokeEvent): void {
+  if (!isMainWindowSender(event)) {
+    throw new Error('非法智能问答会话请求');
+  }
 }
 
 function isSimpleModeDockWindowSender(event: Electron.IpcMainInvokeEvent): boolean {
@@ -906,15 +979,107 @@ function registerIpcHandlers(): void {
     return agentSettingsStore.updateSettings(input);
   });
 
-  ipcMain.handle('agent:ask', async (_event, input: AskAgentInput) => {
+  ipcMain.handle('agent:ask', async (event, input: AskAgentInput) => {
+    if (!isMainWindowSender(event)) {
+      throw new Error('非法智能问答请求');
+    }
     const details = await projectStore.loadProject(input.projectId);
     const settings = await agentSettingsStore.getSettings();
     const apiKey = await agentSettingsStore.getApiKey();
-    return askProjectAgent(details, input, {
-      baseUrl: settings.baseUrl,
-      model: settings.model,
-      apiKey
+    const providerLabel = AGENT_PROVIDER_PRESETS[settings.provider].label;
+    const parentWindow = BrowserWindow.fromWebContents(event.sender);
+    const authorizationSessionId = `legacy-${randomUUID()}`;
+    try {
+      return await askProjectAgent(details, input, {
+        baseUrl: settings.baseUrl,
+        model: settings.model,
+        apiKey
+      }, {
+        authorizeOnlineOrigin: (origin, signal) => authorizeAgentOnlineOrigin(
+          details.project.id,
+          authorizationSessionId,
+          origin,
+          settings.provider,
+          settings.baseUrl,
+          providerLabel,
+          parentWindow,
+          signal
+        ),
+        readOnlineDocument: readOnlineDocumentText
+      });
+    } finally {
+      clearAgentOnlineAuthorizations(details.project.id, authorizationSessionId);
+    }
+  });
+
+  ipcMain.handle('agent:conversations:list', async (event, projectId: string) => {
+    assertMainWindowAgentRequest(event);
+    await projectStore.loadProject(projectId);
+    return agentConversationService.list(projectId);
+  });
+
+  ipcMain.handle('agent:conversations:create', async (event, input: CreateAgentConversationInput) => {
+    assertMainWindowAgentRequest(event);
+    const details = await projectStore.loadProject(input.projectId);
+    selectAgentContextDocuments(details, input.contextSelections);
+    return agentConversationService.create(input);
+  });
+
+  ipcMain.handle('agent:conversations:get', async (event, projectId: string, conversationId: string) => {
+    assertMainWindowAgentRequest(event);
+    await projectStore.loadProject(projectId);
+    return agentConversationService.get(projectId, conversationId);
+  });
+
+  ipcMain.handle('agent:conversations:rename', async (event, input: RenameAgentConversationInput) => {
+    assertMainWindowAgentRequest(event);
+    await projectStore.loadProject(input.projectId);
+    return agentConversationService.rename(input);
+  });
+
+  ipcMain.handle('agent:conversations:delete', async (event, input: DeleteAgentConversationInput) => {
+    assertMainWindowAgentRequest(event);
+    const details = await projectStore.loadProject(input.projectId);
+    await agentConversationService.delete(input);
+    clearAgentOnlineAuthorizations(details.project.id, input.conversationId);
+  });
+
+  ipcMain.handle('agent:conversations:send', async (event, input: SendAgentConversationMessageInput) => {
+    assertMainWindowAgentRequest(event);
+    const details = await projectStore.loadProject(input.projectId);
+    const conversation = await agentConversationService.get(input.projectId, input.conversationId);
+    selectAgentContextDocuments(details, conversation.contextSelections);
+    const settings = await agentSettingsStore.getSettings();
+    const apiKey = await agentSettingsStore.getApiKey();
+    const providerLabel = AGENT_PROVIDER_PRESETS[settings.provider].label;
+    const parentWindow = BrowserWindow.fromWebContents(event.sender);
+    return agentConversationService.sendMessage(input, {
+      details,
+      model: {
+        baseUrl: settings.baseUrl,
+        model: settings.model,
+        apiKey
+      },
+      runtime: {
+        authorizeOnlineOrigin: (origin, signal) => authorizeAgentOnlineOrigin(
+          details.project.id,
+          input.conversationId,
+          origin,
+          settings.provider,
+          settings.baseUrl,
+          providerLabel,
+          parentWindow,
+          signal
+        ),
+        readOnlineDocument: readOnlineDocumentText
+      }
     });
+  });
+
+  ipcMain.handle('agent:conversations:cancel', async (event, input: CancelAgentConversationRunInput) => {
+    assertMainWindowAgentRequest(event);
+    await projectStore.loadProject(input.projectId);
+    return agentConversationService.cancel(input);
   });
 
   ipcMain.handle('window:set-simple-mode-docked', async (event, docked: boolean) => {
@@ -1245,6 +1410,9 @@ function handleSecondInstance(): void {
 function startPrimaryApplication(): void {
   settingsStore = new AppSettingsStore(join(app.getPath('userData'), 'settings.json'));
   agentSettingsStore = new AgentSettingsStore(join(app.getPath('userData'), 'agent-settings.json'));
+  agentConversationService = new AgentConversationService(
+    new AgentConversationStore(join(app.getPath('userData'), 'agent-history', 'v1'))
+  );
   registerIpcHandlers();
   ensureAppTray();
   void settingsStore
