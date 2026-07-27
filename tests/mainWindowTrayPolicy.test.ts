@@ -8,9 +8,9 @@ describe('main window tray policy', () => {
       mainSource.match(/function handleMainWindowClose\(event: Electron\.Event\): void \{[\s\S]*?\n\}/)?.[0] ?? '';
 
     expect(closeHandler).toMatch(
-      /if \(currentLayoutMode === 'simple'\) \{\s*hideOnlineDocumentView\(mainWindow\);\s*void dockMainWindowToEdge\(\);\s*return;\s*\}/
+      /if \(currentLayoutMode === 'simple' && simpleModeEdgeSnapEnabled\) \{\s*hideOnlineDocumentView\(mainWindow\);\s*void dockMainWindowToEdge\(\);\s*return;\s*\}/
     );
-    expect(closeHandler.indexOf("if (currentLayoutMode === 'simple')")).toBeLessThan(
+    expect(closeHandler.indexOf("if (currentLayoutMode === 'simple' && simpleModeEdgeSnapEnabled)")).toBeLessThan(
       closeHandler.indexOf('simpleModeDocked = false;')
     );
   });

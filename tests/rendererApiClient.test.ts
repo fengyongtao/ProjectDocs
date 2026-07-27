@@ -25,12 +25,14 @@ describe('createProjectDocsClient', () => {
     expect(typesSource).toContain('inspectDroppedPath');
     expect(typesSource).toContain('getPathForFile');
     expect(typesSource).toContain('moveDocument');
+    expect(typesSource).toContain('clearOnlineDocumentSession');
     expect(preloadSource).toContain('webUtils.getPathForFile');
     expect(preloadSource).toContain("ipcRenderer.invoke('project:share'");
     expect(preloadSource).toContain("ipcRenderer.invoke('document:addLocalByPath'");
     expect(preloadSource).toContain("ipcRenderer.invoke('directory:addLocalByPath'");
     expect(preloadSource).toContain("ipcRenderer.invoke('drag-drop:inspectPath'");
     expect(preloadSource).toContain("ipcRenderer.invoke('document:move'");
+    expect(preloadSource).toContain("ipcRenderer.invoke('online-document-auth:clear-session'");
     expect(mainSource).toContain("ipcMain.handle('drag-drop:inspectPath'");
     expect(mainSource).toContain("ipcMain.handle('project:share'");
     expect(mainSource).toContain('createProjectSharePackage(details)');
@@ -38,6 +40,7 @@ describe('createProjectDocsClient', () => {
     expect(mainSource).toContain("ipcMain.handle('document:addLocalByPath'");
     expect(mainSource).toContain("ipcMain.handle('directory:addLocalByPath'");
     expect(mainSource).toContain("ipcMain.handle('document:move'");
+    expect(mainSource).toContain("ipcMain.handle('online-document-auth:clear-session'");
   });
 
   test('provides browser demo api when preload api is missing', async () => {

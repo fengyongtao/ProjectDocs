@@ -1,4 +1,4 @@
-﻿import { app, BrowserWindow, dialog, globalShortcut, ipcMain, screen, session, shell, WebContentsView } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, screen, shell, WebContentsView } from 'electron';
 import { Menu, nativeImage, Tray } from 'electron';
 import type * as Electron from 'electron';
 import type {
@@ -15,12 +15,25 @@ import { AppSettingsStore } from './services/appSettingsStore';
 import { AgentSettingsStore } from './services/agentSettingsStore';
 import { AgentConversationStore } from './services/agentConversationStore';
 import { AgentConversationService } from './services/agentConversationService';
+import type { AgentConversationRunContext } from './services/agentConversationService';
 import { createDocumentPreview } from './services/documentPreview';
 import { sanitizeHotkeySettings } from './services/hotkeySettings';
 import { ProjectFileStore } from './services/projectFileStore';
 import { createProjectSharePackage } from './services/projectSharePackage';
 import { askProjectAgent, selectAgentContextDocuments } from './services/projectAgent';
-import { readOnlineDocumentText } from './services/onlineDocumentReader';
+import {
+  parseAddLocalDirectoryInput,
+  parseAddLocalDocumentInput,
+  parseAskAgentInput,
+  parseCreateProjectInput,
+  parseInspectDroppedPathInput,
+  parseSendAgentConversationMessageInput
+} from './services/ipcValidation';
+import {
+  extractOnlineDocumentTextFromLoadedPage,
+  readOnlineDocumentText
+} from './services/onlineDocumentReader';
+import { onlineDocumentSessionService } from './services/onlineDocumentSessionService';
 import {
   createSimpleModeDockWindowOptions,
   getSimpleModeDockBounds,
@@ -31,6 +44,8 @@ import { createMainWindowOptions, mainWindowBoundsForLayoutMode } from './window
 import {
   ONLINE_DOCUMENT_USER_AGENT,
   ONLINE_DOCUMENT_WEBVIEW_PARTITION,
+  isAllowedOnlineDocumentAuthenticationNavigation,
+  isAllowedOnlineDocumentReaderNavigation,
   shouldOpenOnlineDocumentAuthWindow,
   shouldUseOnlineDocumentNativeView
 } from '../shared/onlinePreview';
@@ -38,19 +53,21 @@ import { AGENT_PROVIDER_PRESETS } from '../shared/agentProviders';
 import type {
   AddOnlineDocumentInput,
   AddRemoteDirectoryInput,
-  AskAgentInput,
   AppLayoutSettings,
+  AgentConversationUpdateEvent,
   CancelAgentConversationRunInput,
   CreateAgentConversationInput,
   CreateDirectoryInput,
   DeleteAgentConversationInput,
+  DocumentItem,
+  EditAgentConversationMessageInput,
   HotkeySettings,
   OnlineDocumentAuthEvent,
+  OnlineDocumentAuthState,
   OnlineDocumentViewBounds,
   RenameDirectoryInput,
   RenameDocumentInput,
   RenameAgentConversationInput,
-  SendAgentConversationMessageInput,
   MoveDocumentInput,
   SimpleModeDockAction,
   SimpleModeDockMoveDelta,
@@ -87,11 +104,18 @@ const SIMPLE_MODE_DOCK_DELAY_MS = 450;
 const SIMPLE_MODE_DOCUMENT_OPEN_DOCK_SUPPRESSION_MS = 3000;
 const SIMPLE_MODE_MINIMIZE_DOCK_FOCUS_SUPPRESSION_MS = 1200;
 const SIMPLE_MODE_RESTORE_REPAINT_DELAY_MS = 80;
+const SIMPLE_MODE_DOCK_SLIDE_IN_DURATION_MS = 160;
+const SIMPLE_MODE_DOCK_SLIDE_OUT_DURATION_MS = 220;
+const SIMPLE_MODE_DOCK_SLIDE_STEP_MS = 8;
+const SIMPLE_MODE_DOCK_STRIP_REVEAL_DELAY_MS = 60;
+const SIMPLE_MODE_DOCK_STRIP_FADE_DURATION_MS = 90;
 let currentLayoutMode: AppLayoutSettings['mode'] = 'normal';
+let simpleModeEdgeSnapEnabled = true;
 let simpleModeDocked = false;
 let simpleModeDockInProgress = false;
 let simpleModeDockRestoreBounds: Rectangle | null = null;
 let simpleModeDockTimer: ReturnType<typeof setTimeout> | null = null;
+let simpleModeDockSlideToken = 0;
 let simpleModeDocumentOpenDockSuppressedUntil = 0;
 let simpleModeMinimizeDockFocusSuppressedUntil = 0;
 let simpleModeDockSnapshot: SimpleModeDockSnapshot = createSimpleModeDockSnapshot({
@@ -283,7 +307,7 @@ function handleMainWindowClose(event: Electron.Event): void {
   }
 
   event.preventDefault();
-  if (currentLayoutMode === 'simple') {
+  if (currentLayoutMode === 'simple' && simpleModeEdgeSnapEnabled) {
     hideOnlineDocumentView(mainWindow);
     void dockMainWindowToEdge();
     return;
@@ -306,10 +330,27 @@ function handleOnlineDocumentWindowOpen(
   details: HandlerDetails
 ): WindowOpenHandlerResponse {
   if (shouldOpenOnlineDocumentAuthWindow(details.url)) {
+    const targetDocumentUrl = onlineDocumentViewUrl;
+    if (
+      !targetDocumentUrl
+      || !isAllowedOnlineDocumentAuthenticationNavigation(targetDocumentUrl, details.url)
+    ) {
+      sendOnlineDocumentAuthEvent(window, {
+        type: 'auth-failed',
+        url: details.url,
+        reason: '认证地址与当前在线文档平台不一致'
+      });
+      return { action: 'deny' };
+    }
     return {
       action: 'allow',
       outlivesOpener: true,
-      createWindow: (options) => createOnlineDocumentAuthWindow(window, options, details.url).webContents
+      createWindow: (options) => createOnlineDocumentAuthWindow(
+        window,
+        options,
+        details.url,
+        targetDocumentUrl
+      ).webContents
     };
   }
 
@@ -404,6 +445,83 @@ function assertMainWindowAgentRequest(event: Electron.IpcMainInvokeEvent): void 
   }
 }
 
+/**
+ * 智能问答读取在线文档：优先复用应用内在线预览里已登录、已渲染的页面
+ * （URL 身份由 extractOnlineDocumentTextFromLoadedPage 校验），失败时回退到
+ * 隐藏沙箱读取窗口，由它给出统一的失败原因。
+ */
+async function readAgentOnlineDocument(
+  document: DocumentItem,
+  signal?: AbortSignal
+): Promise<Awaited<ReturnType<typeof readOnlineDocumentText>>> {
+  const view = onlineDocumentView;
+  if (
+    document.url
+    && view
+    && !view.webContents.isDestroyed()
+    && onlineDocumentViewLoadedTargetUrl
+    && onlineDocumentViewLoadedTargetUrl === onlineDocumentViewUrl
+  ) {
+    try {
+      const previewResult = await extractOnlineDocumentTextFromLoadedPage(view.webContents, document.url);
+      if (previewResult) {
+        return previewResult;
+      }
+    } catch (error) {
+      console.warn('Failed to read online document from the preview view:', error);
+    }
+  }
+
+  return readOnlineDocumentText(document, signal);
+}
+
+/**
+ * Builds the run context shared by the send and edit handlers, wiring an `onUpdate`
+ * callback that pushes incremental conversation snapshots to the renderer over the
+ * `agent:conversations:update` channel so streaming tokens and steps appear live.
+ */
+async function createAgentConversationRunContext(
+  event: Electron.IpcMainInvokeEvent,
+  projectId: string,
+  conversationId: string
+): Promise<AgentConversationRunContext> {
+  const details = await projectStore.loadProject(projectId);
+  const conversation = await agentConversationService.get(projectId, conversationId);
+  selectAgentContextDocuments(details, conversation.contextSelections);
+  const settings = await agentSettingsStore.getSettings();
+  const apiKey = await agentSettingsStore.getApiKey();
+  const providerLabel = AGENT_PROVIDER_PRESETS[settings.provider].label;
+  const parentWindow = BrowserWindow.fromWebContents(event.sender);
+  return {
+    details,
+    model: {
+      baseUrl: settings.baseUrl,
+      model: settings.model,
+      apiKey
+    },
+    runtime: {
+      authorizeOnlineOrigin: (origin, signal) => authorizeAgentOnlineOrigin(
+        details.project.id,
+        conversationId,
+        origin,
+        settings.provider,
+        settings.baseUrl,
+        providerLabel,
+        parentWindow,
+        signal
+      ),
+      readOnlineDocument: readAgentOnlineDocument
+    },
+    onUpdate: (updated) => {
+      if (event.sender.isDestroyed()) {
+        return;
+      }
+      const payload: AgentConversationUpdateEvent = { conversation: updated };
+      event.sender.send('agent:conversations:update', payload);
+    }
+  };
+}
+
 function isSimpleModeDockWindowSender(event: Electron.IpcMainInvokeEvent): boolean {
   const senderWindow = BrowserWindow.fromWebContents(event.sender);
   return Boolean(simpleModeDockWindow && !simpleModeDockWindow.isDestroyed() && senderWindow === simpleModeDockWindow);
@@ -453,8 +571,25 @@ async function showSimpleModeDockWindow(sourceBounds: Rectangle): Promise<boolea
     return false;
   }
 
-  dockWindow.show();
-  return true;
+  dockWindow.setOpacity(0);
+  dockWindow.showInactive();
+  // showInactive 不会提升 Z 序：显式抬到高置顶层级，避免被其他置顶窗口遮挡。
+  dockWindow.setAlwaysOnTop(true, 'screen-saver');
+  dockWindow.moveTop();
+  await new Promise((resolve) => setTimeout(resolve, SIMPLE_MODE_DOCK_STRIP_REVEAL_DELAY_MS));
+  const fadeStartedAt = Date.now();
+  for (;;) {
+    if (dockWindow.isDestroyed()) {
+      return false;
+    }
+
+    const fadeProgress = Math.min(1, (Date.now() - fadeStartedAt) / SIMPLE_MODE_DOCK_STRIP_FADE_DURATION_MS);
+    dockWindow.setOpacity(fadeProgress);
+    if (fadeProgress >= 1) {
+      return true;
+    }
+    await waitForDockSlideStep();
+  }
 }
 
 function moveSimpleModeDockAlongEdge(deltaY: number): void {
@@ -469,16 +604,94 @@ function moveSimpleModeDockAlongEdge(deltaY: number): void {
   const x = display.workArea.x;
   const y = Math.max(display.workArea.y, Math.min(currentBounds.y + deltaY, maxY));
   dockWindow.setBounds({ x, y, width: currentBounds.width, height: currentBounds.height });
+  dockWindow.moveTop();
+}
+
+function waitForDockSlideStep(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, SIMPLE_MODE_DOCK_SLIDE_STEP_MS));
+}
+
+function getSimpleModeDockEdgeHiddenBounds(bounds: Rectangle, workArea: Rectangle): Rectangle {
+  return { ...bounds, x: workArea.x - bounds.width + 1 };
+}
+
+function isRectOnAnotherDisplay(rect: Rectangle, currentDisplay: Electron.Display): boolean {
+  return screen.getAllDisplays().some((display) => {
+    if (display.id === currentDisplay.id) {
+      return false;
+    }
+
+    const bounds = display.bounds;
+    return (
+      rect.x < bounds.x + bounds.width &&
+      rect.x + rect.width > bounds.x &&
+      rect.y < bounds.y + bounds.height &&
+      rect.y + rect.height > bounds.y
+    );
+  });
+}
+
+function cancelSimpleModeDockSlide(): number {
+  simpleModeDockSlideToken += 1;
+  return simpleModeDockSlideToken;
+}
+
+type DockSlideEasing = 'slide-in' | 'slide-out';
+type DockSlideFade = 'in' | 'out';
+
+function easeDockSlideProgress(progress: number, easing: DockSlideEasing): number {
+  if (easing === 'slide-in') {
+    return progress * progress * (3 - 2 * progress);
+  }
+
+  return 1 - (1 - progress) ** 4;
+}
+
+async function slideMainWindowHorizontally(
+  window: BrowserWindow,
+  fromBounds: Rectangle,
+  toX: number,
+  easing: DockSlideEasing,
+  durationMs: number,
+  fade?: DockSlideFade
+): Promise<void> {
+  const slideToken = cancelSimpleModeDockSlide();
+  const startedAt = Date.now();
+  if (!fade) {
+    window.setOpacity(1);
+  }
+
+  for (;;) {
+    if (slideToken !== simpleModeDockSlideToken || window.isDestroyed()) {
+      return;
+    }
+
+    const progress = Math.min(1, (Date.now() - startedAt) / durationMs);
+    const easedProgress = easeDockSlideProgress(progress, easing);
+    const x = Math.round(fromBounds.x + (toX - fromBounds.x) * easedProgress);
+    window.setBounds({ ...fromBounds, x });
+    if (fade === 'out') {
+      window.setOpacity(1 - progress);
+    } else if (fade === 'in') {
+      window.setOpacity(progress);
+    }
+    if (progress >= 1) {
+      return;
+    }
+    await waitForDockSlideStep();
+  }
 }
 
 function resetSimpleModeDockState(): void {
   clearSimpleModeDockTimer();
+  cancelSimpleModeDockSlide();
   simpleModeDocked = false;
   simpleModeDockRestoreBounds = null;
   if (simpleModeDockWindow && !simpleModeDockWindow.isDestroyed()) {
     simpleModeDockWindow.hide();
   }
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    mainWindow.setOpacity(1);
     mainWindow.show();
     repaintMainWindowAfterDockRestore(mainWindow);
   }
@@ -490,6 +703,7 @@ async function dockMainWindowToEdge(options: SimpleModeDockOptions = {}): Promis
     !mainWindow ||
     mainWindow.isDestroyed() ||
     currentLayoutMode !== 'simple' ||
+    !simpleModeEdgeSnapEnabled ||
     simpleModeDocked ||
     simpleModeDockInProgress
   ) {
@@ -503,8 +717,35 @@ async function dockMainWindowToEdge(options: SimpleModeDockOptions = {}): Promis
   const currentBounds = window.getBounds();
 
   try {
+    if (shouldHideMainWindow && window.isVisible() && !window.isMinimized()) {
+      const display = screen.getDisplayMatching(currentBounds);
+      const edgeHiddenBounds = getSimpleModeDockEdgeHiddenBounds(currentBounds, display.workArea);
+      if (isRectOnAnotherDisplay(edgeHiddenBounds, display)) {
+        await slideMainWindowHorizontally(
+          window,
+          currentBounds,
+          display.workArea.x,
+          'slide-in',
+          SIMPLE_MODE_DOCK_SLIDE_IN_DURATION_MS,
+          'out'
+        );
+      } else {
+        await slideMainWindowHorizontally(
+          window,
+          currentBounds,
+          edgeHiddenBounds.x,
+          'slide-in',
+          SIMPLE_MODE_DOCK_SLIDE_IN_DURATION_MS
+        );
+      }
+    }
+
     const isDockShown = await showSimpleModeDockWindow(currentBounds);
     if (!isDockShown) {
+      if (!window.isDestroyed()) {
+        window.setBounds(currentBounds);
+        window.setOpacity(1);
+      }
       return;
     }
 
@@ -513,7 +754,10 @@ async function dockMainWindowToEdge(options: SimpleModeDockOptions = {}): Promis
     emitSimpleModeDockState();
     emitSimpleModeDockSnapshot();
     if (shouldHideMainWindow && !window.isDestroyed()) {
+      window.setOpacity(0);
       window.hide();
+      window.setBounds(currentBounds);
+      window.setOpacity(1);
     }
   } catch (error) {
     console.warn('Failed to dock simple mode main window:', error);
@@ -533,6 +777,7 @@ function expandSimpleModeWindow(focusWindow: boolean): void {
   }
 
   clearSimpleModeDockTimer();
+  const wasDocked = simpleModeDocked;
   const simpleBounds = mainWindowBoundsForLayoutMode('simple');
   const restoreBounds = simpleModeDockRestoreBounds ?? mainWindow.getBounds();
   const display = screen.getDisplayMatching(restoreBounds);
@@ -542,9 +787,6 @@ function expandSimpleModeWindow(focusWindow: boolean): void {
   const maxY = display.workArea.y + Math.max(0, display.workArea.height - height);
 
   simpleModeDocked = false;
-  if (simpleModeDockWindow && !simpleModeDockWindow.isDestroyed()) {
-    simpleModeDockWindow.hide();
-  }
   simpleModeDockRestoreBounds = {
     x: Math.max(display.workArea.x, Math.min(restoreBounds.x, maxX)),
     y: Math.max(display.workArea.y, Math.min(restoreBounds.y, maxY)),
@@ -552,20 +794,59 @@ function expandSimpleModeWindow(focusWindow: boolean): void {
     height
   };
   mainWindow.setMinimumSize(simpleBounds.minWidth, simpleBounds.minHeight);
-  mainWindow.setBounds(simpleModeDockRestoreBounds);
+  const edgeHiddenBounds = getSimpleModeDockEdgeHiddenBounds(simpleModeDockRestoreBounds, display.workArea);
+  const shouldFadeInFromEdge = wasDocked && isRectOnAnotherDisplay(edgeHiddenBounds, display);
+  const slideStartBounds = wasDocked
+    ? shouldFadeInFromEdge
+      ? { ...simpleModeDockRestoreBounds, x: display.workArea.x }
+      : edgeHiddenBounds
+    : simpleModeDockRestoreBounds;
+  mainWindow.setBounds(slideStartBounds);
   emitSimpleModeDockState();
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
   }
+  if (shouldFadeInFromEdge) {
+    mainWindow.setOpacity(0);
+  }
   mainWindow.show();
-  repaintMainWindowAfterDockRestore(mainWindow);
+  if (simpleModeDockWindow && !simpleModeDockWindow.isDestroyed()) {
+    simpleModeDockWindow.hide();
+  }
+  if (wasDocked) {
+    const window = mainWindow;
+    const targetBounds = simpleModeDockRestoreBounds;
+    void slideMainWindowHorizontally(
+      window,
+      slideStartBounds,
+      targetBounds.x,
+      'slide-out',
+      SIMPLE_MODE_DOCK_SLIDE_OUT_DURATION_MS,
+      shouldFadeInFromEdge ? 'in' : undefined
+    ).then(() => {
+      if (window.isDestroyed()) {
+        return;
+      }
+      window.setBounds(targetBounds);
+      window.setOpacity(1);
+      repaintMainWindowAfterDockRestore(window);
+    });
+  } else {
+    repaintMainWindowAfterDockRestore(mainWindow);
+  }
   if (focusWindow) {
     mainWindow.focus();
   }
 }
 
 function scheduleSimpleModeDock(delayMs = SIMPLE_MODE_DOCK_DELAY_MS): void {
-  if (!mainWindow || mainWindow.isDestroyed() || currentLayoutMode !== 'simple' || simpleModeDocked) {
+  if (
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    currentLayoutMode !== 'simple' ||
+    !simpleModeEdgeSnapEnabled ||
+    simpleModeDocked
+  ) {
     return;
   }
 
@@ -606,7 +887,7 @@ function handleMainWindowBlur(): void {
 }
 
 function handleMainWindowMinimize(): void {
-  if (!mainWindow || mainWindow.isDestroyed() || currentLayoutMode !== 'simple') {
+  if (!mainWindow || mainWindow.isDestroyed() || currentLayoutMode !== 'simple' || !simpleModeEdgeSnapEnabled) {
     return;
   }
 
@@ -768,7 +1049,7 @@ function ensureOnlineDocumentView(window: BrowserWindow): WebContentsView {
   onlineDocumentView.webContents.on('did-finish-load', () => {
     const currentUrl = onlineDocumentView?.webContents.getURL() ?? '';
     if (shouldUseOnlineDocumentNativeView(currentUrl)) {
-      void persistOnlineDocumentSession();
+      void onlineDocumentSessionService.persist();
     }
   });
   window.contentView.addChildView(onlineDocumentView);
@@ -787,7 +1068,8 @@ function sanitizeOnlineDocumentViewBounds(bounds: OnlineDocumentViewBounds): Rec
 function createOnlineDocumentAuthWindow(
   parentWindow: BrowserWindow,
   options: BrowserWindowConstructorOptions,
-  initialUrl: string
+  initialUrl: string,
+  targetDocumentUrl: string
 ): BrowserWindow {
   const authWindow = new BrowserWindow({
     ...options,
@@ -797,7 +1079,7 @@ function createOnlineDocumentAuthWindow(
     minWidth: 420,
     minHeight: 520,
     show: true,
-    title: '浼佷笟寰俊璁よ瘉',
+    title: '在线文档认证',
     autoHideMenuBar: true,
     webPreferences: {
       ...options.webPreferences,
@@ -811,6 +1093,9 @@ function createOnlineDocumentAuthWindow(
   authWindow.webContents.setUserAgent(ONLINE_DOCUMENT_USER_AGENT);
   sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-window-created', url: initialUrl });
   let lastAuthWindowUrl = initialUrl;
+  let targetReloadRequested = false;
+  let verificationInProgress = false;
+  let authenticationCompleted = false;
 
   const notifyReload = (): void => {
     if (!parentWindow.isDestroyed()) {
@@ -818,41 +1103,106 @@ function createOnlineDocumentAuthWindow(
     }
   };
 
-  const syncDocumentUrlFromAuthWindow = (url: string): void => {
-    if (!shouldUseOnlineDocumentNativeView(url) || parentWindow.isDestroyed()) {
+  const preventUntrustedAuthenticationNavigation = (event: Electron.Event, url: string): void => {
+    if (isAllowedOnlineDocumentAuthenticationNavigation(targetDocumentUrl, url)) {
       return;
     }
 
-    parentWindow.webContents.send('online-document:open-in-current-view', url);
-    loadOnlineDocumentViewUrl(parentWindow, url);
+    event.preventDefault();
+    sendOnlineDocumentAuthEvent(parentWindow, {
+      type: 'auth-failed',
+      url,
+      reason: '认证页面尝试跳转到当前平台之外，已阻止'
+    });
   };
 
-  const finishAuthWindowAfterDocumentLoad = async (url: string): Promise<void> => {
-    if (!shouldUseOnlineDocumentNativeView(url) || parentWindow.isDestroyed()) {
+  const verifyAuthenticationAfterDocumentLoad = async (): Promise<void> => {
+    if (verificationInProgress || authenticationCompleted || parentWindow.isDestroyed()) {
       return;
     }
 
-    parentWindow.webContents.send('online-document:open-in-current-view', url);
-    loadOnlineDocumentViewUrl(parentWindow, url);
-    await persistOnlineDocumentSession();
-    sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-session-persisted', url });
+    verificationInProgress = true;
+    sendOnlineDocumentAuthEvent(parentWindow, {
+      type: 'auth-verification-started',
+      url: targetDocumentUrl
+    });
+    try {
+      const verification = await onlineDocumentSessionService.verifyLoadedDocument(
+        authWindow.webContents,
+        targetDocumentUrl
+      );
+      if (verification.status !== 'authenticated') {
+        sendOnlineDocumentAuthEvent(parentWindow, {
+          type: 'auth-failed',
+          url: verification.finalUrl,
+          platformId: verification.platformId ?? undefined,
+          reason: verification.reason ?? '在线文档登录验证失败'
+        });
+        return;
+      }
 
-    if (!authWindow.isDestroyed()) {
-      authWindow.close();
+      authenticationCompleted = true;
+      parentWindow.webContents.send('online-document:open-in-current-view', targetDocumentUrl);
+      loadOnlineDocumentViewUrl(parentWindow, targetDocumentUrl);
+      sendOnlineDocumentAuthEvent(parentWindow, {
+        type: 'auth-session-persisted',
+        url: verification.finalUrl,
+        platformId: verification.platformId ?? undefined
+      });
+
+      if (!authWindow.isDestroyed()) {
+        authWindow.close();
+      }
+    } catch (error) {
+      sendOnlineDocumentAuthEvent(parentWindow, {
+        type: 'auth-failed',
+        url: authWindow.webContents.getURL(),
+        reason: error instanceof Error
+          ? `在线文档登录验证异常（${error.name}）`
+          : '在线文档登录验证失败'
+      });
+    } finally {
+      verificationInProgress = false;
     }
   };
 
-  authWindow.webContents.setWindowOpenHandler((details) => handleOnlineDocumentWindowOpen(parentWindow, details));
+  authWindow.webContents.on('will-navigate', preventUntrustedAuthenticationNavigation);
+  authWindow.webContents.on('will-redirect', preventUntrustedAuthenticationNavigation);
+  authWindow.webContents.setWindowOpenHandler((details) => {
+    if (!isAllowedOnlineDocumentAuthenticationNavigation(targetDocumentUrl, details.url)) {
+      sendOnlineDocumentAuthEvent(parentWindow, {
+        type: 'auth-failed',
+        url: details.url,
+        reason: '认证弹窗尝试打开当前平台之外的地址，已阻止'
+      });
+      return { action: 'deny' };
+    }
+
+    void authWindow.webContents.loadURL(details.url);
+    return { action: 'deny' };
+  });
   authWindow.webContents.on('did-navigate', (_event, url) => {
     lastAuthWindowUrl = url;
     sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-window-navigated', url });
-    syncDocumentUrlFromAuthWindow(url);
   });
   authWindow.webContents.on('did-finish-load', () => {
     const currentUrl = authWindow.webContents.getURL();
     lastAuthWindowUrl = currentUrl;
     sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-window-loaded', url: currentUrl });
-    void finishAuthWindowAfterDocumentLoad(currentUrl);
+    if (!shouldUseOnlineDocumentNativeView(currentUrl)) {
+      targetReloadRequested = false;
+      return;
+    }
+
+    if (!isAllowedOnlineDocumentReaderNavigation(targetDocumentUrl, currentUrl)) {
+      if (!targetReloadRequested) {
+        targetReloadRequested = true;
+        void authWindow.webContents.loadURL(targetDocumentUrl);
+      }
+      return;
+    }
+
+    void verifyAuthenticationAfterDocumentLoad();
   });
   authWindow.on('closed', () => {
     sendOnlineDocumentAuthEvent(parentWindow, { type: 'auth-window-closed', url: lastAuthWindowUrl });
@@ -860,12 +1210,6 @@ function createOnlineDocumentAuthWindow(
   });
 
   return authWindow;
-}
-
-async function persistOnlineDocumentSession(): Promise<void> {
-  const onlineDocumentSession = session.fromPartition(ONLINE_DOCUMENT_WEBVIEW_PARTITION);
-  await onlineDocumentSession.cookies.flushStore();
-  onlineDocumentSession.flushStorageData();
 }
 
 function sendOnlineDocumentAuthEvent(
@@ -878,8 +1222,18 @@ function sendOnlineDocumentAuthEvent(
 
   parentWindow.webContents.send('online-document:auth-event', {
     ...event,
+    url: event.url ? toSafeOnlineDocumentDisplayUrl(event.url) : undefined,
     occurredAt: new Date().toISOString()
   } satisfies OnlineDocumentAuthEvent);
+}
+
+function toSafeOnlineDocumentDisplayUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return '';
+  }
 }
 
 function toggleMainWindow(): void {
@@ -888,7 +1242,7 @@ function toggleMainWindow(): void {
     return;
   }
 
-  if (currentLayoutMode === 'simple') {
+  if (currentLayoutMode === 'simple' && simpleModeEdgeSnapEnabled) {
     if (simpleModeDocked || mainWindow.isMinimized() || !mainWindow.isVisible()) {
       expandSimpleModeWindow(true);
       return;
@@ -948,9 +1302,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('settings:updateLayout', async (event, input: AppLayoutSettings) => {
     const previousLayoutMode = currentLayoutMode;
+    const previousEdgeSnapEnabled = simpleModeEdgeSnapEnabled;
     const settings = await settingsStore.updateSettings({ layout: input });
     currentLayoutMode = settings.layout.mode;
-    if (previousLayoutMode !== currentLayoutMode) {
+    simpleModeEdgeSnapEnabled = settings.layout.edgeSnapEnabled;
+    if (previousLayoutMode !== currentLayoutMode || (previousEdgeSnapEnabled && !simpleModeEdgeSnapEnabled)) {
       resetSimpleModeDockState();
     }
     applyMainWindowLayoutMode(BrowserWindow.fromWebContents(event.sender), settings.layout.mode, {
@@ -979,10 +1335,11 @@ function registerIpcHandlers(): void {
     return agentSettingsStore.updateSettings(input);
   });
 
-  ipcMain.handle('agent:ask', async (event, input: AskAgentInput) => {
+  ipcMain.handle('agent:ask', async (event, rawInput: unknown) => {
     if (!isMainWindowSender(event)) {
       throw new Error('非法智能问答请求');
     }
+    const input = parseAskAgentInput(rawInput);
     const details = await projectStore.loadProject(input.projectId);
     const settings = await agentSettingsStore.getSettings();
     const apiKey = await agentSettingsStore.getApiKey();
@@ -1005,7 +1362,7 @@ function registerIpcHandlers(): void {
           parentWindow,
           signal
         ),
-        readOnlineDocument: readOnlineDocumentText
+        readOnlineDocument: readAgentOnlineDocument
       });
     } finally {
       clearAgentOnlineAuthorizations(details.project.id, authorizationSessionId);
@@ -1044,36 +1401,17 @@ function registerIpcHandlers(): void {
     clearAgentOnlineAuthorizations(details.project.id, input.conversationId);
   });
 
-  ipcMain.handle('agent:conversations:send', async (event, input: SendAgentConversationMessageInput) => {
+  ipcMain.handle('agent:conversations:send', async (event, rawInput: unknown) => {
     assertMainWindowAgentRequest(event);
-    const details = await projectStore.loadProject(input.projectId);
-    const conversation = await agentConversationService.get(input.projectId, input.conversationId);
-    selectAgentContextDocuments(details, conversation.contextSelections);
-    const settings = await agentSettingsStore.getSettings();
-    const apiKey = await agentSettingsStore.getApiKey();
-    const providerLabel = AGENT_PROVIDER_PRESETS[settings.provider].label;
-    const parentWindow = BrowserWindow.fromWebContents(event.sender);
-    return agentConversationService.sendMessage(input, {
-      details,
-      model: {
-        baseUrl: settings.baseUrl,
-        model: settings.model,
-        apiKey
-      },
-      runtime: {
-        authorizeOnlineOrigin: (origin, signal) => authorizeAgentOnlineOrigin(
-          details.project.id,
-          input.conversationId,
-          origin,
-          settings.provider,
-          settings.baseUrl,
-          providerLabel,
-          parentWindow,
-          signal
-        ),
-        readOnlineDocument: readOnlineDocumentText
-      }
-    });
+    const input = parseSendAgentConversationMessageInput(rawInput);
+    const runContext = await createAgentConversationRunContext(event, input.projectId, input.conversationId);
+    return agentConversationService.sendMessage(input, runContext);
+  });
+
+  ipcMain.handle('agent:conversations:edit', async (event, input: EditAgentConversationMessageInput) => {
+    assertMainWindowAgentRequest(event);
+    const runContext = await createAgentConversationRunContext(event, input.projectId, input.conversationId);
+    return agentConversationService.editMessage(input, runContext);
   });
 
   ipcMain.handle('agent:conversations:cancel', async (event, input: CancelAgentConversationRunInput) => {
@@ -1088,6 +1426,9 @@ function registerIpcHandlers(): void {
     }
 
     if (docked) {
+      if (!simpleModeEdgeSnapEnabled) {
+        return;
+      }
       await dockMainWindowToEdge();
       return;
     }
@@ -1140,7 +1481,8 @@ function registerIpcHandlers(): void {
     return projectStore.listProjects(workspacePath);
   });
 
-  ipcMain.handle('project:create', async (_event, workspacePath: string, name: string) => {
+  ipcMain.handle('project:create', async (_event, rawWorkspacePath: unknown, rawName: unknown) => {
+    const { workspacePath, name } = parseCreateProjectInput(rawWorkspacePath, rawName);
     const project = await projectStore.createProject(workspacePath, name);
     await settingsStore.updateSettings({ workspacePath, lastProjectId: project.id });
     return project;
@@ -1205,8 +1547,8 @@ function registerIpcHandlers(): void {
     });
   });
 
-  ipcMain.handle('directory:addLocalByPath', async (_event, input) => {
-    return projectStore.addLocalDirectoryByPath(input);
+  ipcMain.handle('directory:addLocalByPath', async (_event, input: unknown) => {
+    return projectStore.addLocalDirectoryByPath(parseAddLocalDirectoryInput(input));
   });
 
   ipcMain.handle('directory:addRemote', async (_event, input: AddRemoteDirectoryInput) => {
@@ -1230,8 +1572,8 @@ function registerIpcHandlers(): void {
     return projectStore.loadProject(input.projectId);
   });
 
-  ipcMain.handle('document:addLocalByPath', async (_event, input) => {
-    return projectStore.addLocalDocumentByPath(input);
+  ipcMain.handle('document:addLocalByPath', async (_event, input: unknown) => {
+    return projectStore.addLocalDocumentByPath(parseAddLocalDocumentInput(input));
   });
 
   ipcMain.handle('document:addOnline', async (_event, input: AddOnlineDocumentInput) => {
@@ -1239,8 +1581,8 @@ function registerIpcHandlers(): void {
     return projectStore.loadProject(input.projectId);
   });
 
-  ipcMain.handle('drag-drop:inspectPath', async (_event, path: string) => {
-    const droppedPath = path.trim();
+  ipcMain.handle('drag-drop:inspectPath', async (_event, path: unknown) => {
+    const droppedPath = parseInspectDroppedPathInput(path);
     const pathStats = await stat(droppedPath);
     return {
       path: droppedPath,
@@ -1341,6 +1683,30 @@ function registerIpcHandlers(): void {
   ipcMain.handle('online-document-view:hide', async (event) => {
     hideOnlineDocumentView(BrowserWindow.fromWebContents(event.sender));
   });
+
+  ipcMain.handle('online-document-auth:clear-session', async (event, url: string) => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window) {
+      throw new Error('无法找到在线文档所属窗口');
+    }
+
+    const platformId = await onlineDocumentSessionService.clearPlatformData(url);
+    const occurredAt = new Date().toISOString();
+    sendOnlineDocumentAuthEvent(window, {
+      type: 'auth-session-cleared',
+      url,
+      platformId
+    });
+    if (onlineDocumentView && onlineDocumentViewWindow === window && onlineDocumentViewUrl) {
+      loadOnlineDocumentViewUrlInPlace(onlineDocumentView, onlineDocumentViewUrl);
+    }
+
+    return {
+      status: 'cleared',
+      platformId,
+      occurredAt
+    } satisfies OnlineDocumentAuthState;
+  });
 }
 
 function isUncPath(path: string): boolean {
@@ -1408,6 +1774,7 @@ function handleSecondInstance(): void {
 }
 
 function startPrimaryApplication(): void {
+  onlineDocumentSessionService.getSession();
   settingsStore = new AppSettingsStore(join(app.getPath('userData'), 'settings.json'));
   agentSettingsStore = new AgentSettingsStore(join(app.getPath('userData'), 'agent-settings.json'));
   agentConversationService = new AgentConversationService(
@@ -1421,6 +1788,7 @@ function startPrimaryApplication(): void {
       void registerToggleShortcut(settings.hotkey).catch((error) => {
         console.warn('Failed to register global shortcut:', error);
       });
+      simpleModeEdgeSnapEnabled = settings.layout.edgeSnapEnabled;
       mainWindow = ensureMainWindowForLayoutMode(settings.layout.mode);
       applyMainWindowLayoutMode(mainWindow, settings.layout.mode, { docked: simpleModeDocked });
     })
@@ -1440,6 +1808,7 @@ function handleAppActivate(): void {
   void settingsStore
     .getSettings()
     .then((settings) => {
+      simpleModeEdgeSnapEnabled = settings.layout.edgeSnapEnabled;
       mainWindow = ensureMainWindowForLayoutMode(settings.layout.mode);
       applyMainWindowLayoutMode(mainWindow, settings.layout.mode, { docked: simpleModeDocked });
     })

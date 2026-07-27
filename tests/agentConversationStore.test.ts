@@ -230,6 +230,47 @@ describe('AgentConversationStore', () => {
   it('returns an empty list when a project has no conversation directory', async () => {
     await expect(store.list('empty-project')).resolves.toEqual([]);
   });
+
+  it('truncates a message and everything after it, resetting the conversation to idle', async () => {
+    const created = await store.create({ projectId: 'project-1', contextSelections: [] });
+    await store.save({
+      ...created,
+      status: 'failed',
+      lastError: '模型连接失败',
+      messageCount: 4,
+      messages: [
+        createMessage('user-1', '第一个问题'),
+        createMessage('assistant-1', '第一个回答', 'assistant'),
+        createMessage('user-2', '第二个问题'),
+        createMessage('assistant-2', '第二个回答', 'assistant')
+      ]
+    });
+
+    const truncated = await store.truncateFromMessage({
+      projectId: 'project-1',
+      conversationId: created.id,
+      messageId: 'user-2'
+    });
+
+    expect(truncated.messages.map((message) => message.id)).toEqual(['user-1', 'assistant-1']);
+    expect(truncated.messageCount).toBe(2);
+    expect(truncated.status).toBe('idle');
+    expect(truncated).not.toHaveProperty('lastError');
+
+    const persisted = JSON.parse(
+      await readFile(conversationFilePath(storageRoot, 'project-1', created.id), 'utf-8')
+    ) as AgentConversation;
+    expect(persisted.messages.map((message) => message.id)).toEqual(['user-1', 'assistant-1']);
+  });
+
+  it('rejects truncation when the target message id is unknown', async () => {
+    const created = await store.create({ projectId: 'project-1', contextSelections: [] });
+    await store.save({ ...created, messages: [createMessage('user-1', '唯一的问题')], messageCount: 1 });
+
+    await expect(
+      store.truncateFromMessage({ projectId: 'project-1', conversationId: created.id, messageId: 'missing' })
+    ).rejects.toMatchObject({ code: 'not-found' });
+  });
 });
 
 function conversationFilePath(root: string, projectId: string, conversationId: string): string {

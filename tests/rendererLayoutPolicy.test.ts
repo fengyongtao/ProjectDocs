@@ -19,7 +19,7 @@ describe('renderer layout policy', () => {
 
     expect(styles).toContain('--workbench-sidebar-column: max(220px, min(var(--sidebar-width, 286px), 30vw))');
     expect(styles).toContain('--workbench-inspector-column: max(220px, min(286px, 22vw))');
-    expect(styles).toContain('--workbench-agent-column: max(300px, min(400px, 30vw))');
+    expect(styles).toContain('--workbench-agent-column: max(300px, min(var(--agent-panel-width, 400px), 40vw))');
     expect(styles).toMatch(/\.workbench\s*{[^}]*minmax\(320px, 1fr\)[^}]*var\(--workbench-inspector-column\)[^}]*48px;/s);
     expect(styles).toMatch(/\.workbench\.agent-open\s*{[^}]*minmax\(280px, 1fr\)[^}]*var\(--workbench-agent-column\)[^}]*48px;/s);
   });
@@ -44,6 +44,31 @@ describe('renderer layout policy', () => {
     expect(rendererSource).toContain('updateLayout');
     expect(styles).toContain('var(--sidebar-width,');
     expect(styles).toContain('.sidebar-resizer');
+  });
+
+  test('supports a resizable toggleable agent panel styled like the sidebar', async () => {
+    const rendererSource = await readFile('src/renderer/src/main.tsx', 'utf-8');
+    const styles = await readFile('src/renderer/src/styles.css', 'utf-8');
+
+    // Persisted width plus drag, keyboard and double-click-to-reset affordances.
+    expect(rendererSource).toContain('agentPanelWidth');
+    expect(rendererSource).toContain('persistAgentPanelWidth');
+    expect(rendererSource).toContain('agent-panel-resizer');
+    expect(rendererSource).toContain('function resizeAgentPanelWithKeyboard');
+    expect(rendererSource).toContain('aria-valuemin={AGENT_PANEL_WIDTH_MIN}');
+    expect(rendererSource).toContain('aria-valuemax={AGENT_PANEL_WIDTH_MAX}');
+    expect(rendererSource).toContain('aria-valuenow={agentPanelWidth}');
+    expect(rendererSource).toContain("'--agent-panel-width': `${agentPanelWidth}px`");
+    expect(rendererSource).toContain('setAgentPanelWidth(DEFAULT_LAYOUT_SETTINGS.agentPanelWidth);');
+    // Both side rails toggle open/closed from their rail buttons.
+    expect(rendererSource).toContain('setSidebarPanelOpen');
+    expect(rendererSource).toContain('setIsAgentPanelOpen');
+    // The resizers and panel chrome share one visual system.
+    expect(styles).toContain('.sidebar-resizer,\n.agent-panel-resizer');
+    expect(styles).toMatch(/\.agent-panel-resizer\s*{[^}]*border-left:\s*1px solid var\(--color-border\);/s);
+    expect(styles).toMatch(/\.agent-panel\s*{[^}]*background:\s*var\(--color-surface\);[^}]*box-shadow:\s*var\(--shadow-panel\);/s);
+    expect(styles).toMatch(/\.agent-panel\s*{[^}]*border-radius:\s*var\(--radius-panel\) 0 0 var\(--radius-panel\);/s);
+    expect(styles).toMatch(/\.workbench\.agent-open\s*{[^}]*6px var\(--workbench-agent-column\)/s);
   });
 
   test('supports collapsible left directory sidebar', async () => {
@@ -71,7 +96,7 @@ describe('renderer layout policy', () => {
     expect(rendererSource).toContain('className="simple-mode-shell"');
     expect(rendererSource).toContain('className="simple-mode-tree"');
     expect(rendererSource).not.toContain('simple-mode-docked-shell');
-    expect(dockSource).toContain('className="dock-shell"');
+    expect(dockSource).toContain("'dock-shell has-error' : 'dock-shell'");
     expect(rendererSource).toContain('onSelectDocument={openDocument}');
     expect(rendererSource).toContain('显示模式');
     expect(rendererSource).toContain('简易模式');
@@ -108,7 +133,7 @@ describe('renderer layout policy', () => {
     expect(styles).toContain('@media (prefers-reduced-motion: no-preference)');
   });
 
-  test('lets the dock strip slide along its docked edge without blocking dock action buttons', async () => {
+  test('lets the narrow dock strip slide along its docked edge', async () => {
     const dockStyles = await readFile('src/renderer/src/dock.css', 'utf-8');
     const dockSource = await readFile('src/renderer/src/dock.tsx', 'utf-8');
 
@@ -117,30 +142,33 @@ describe('renderer layout policy', () => {
     expect(dockSource).toContain('projectDocs?.moveSimpleModeDockAlongEdge({ deltaY })');
     expect(dockSource).toContain("event.currentTarget.setPointerCapture(event.pointerId)");
     expect(dockStyles).not.toContain('-webkit-app-region: drag;');
-    expect(dockStyles).toMatch(/\.dock-shell\s*{[^}]*cursor:\s*ns-resize;/s);
-    expect(dockStyles).toMatch(/\.dock-action\s*{[^}]*cursor:\s*pointer;/s);
+    expect(dockStyles).toMatch(/\.dock-shell\s*{[^}]*cursor:\s*pointer;/s);
   });
 
-  test('treats svg icon children inside dock buttons as dock action targets', async () => {
+  test('expands the window when the narrow dock strip is hovered or clicked', async () => {
     const dockSource = await readFile('src/renderer/src/dock.tsx', 'utf-8');
-    const isDockActionTargetBody =
-      dockSource.match(/function isDockActionTarget\(target: EventTarget \| null\): boolean \{[\s\S]*?\n\}/)?.[0] ??
-      '';
 
-    expect(isDockActionTargetBody).toContain('target instanceof Element');
-    expect(isDockActionTargetBody).toContain("target.closest('.dock-action')");
-    expect(isDockActionTargetBody).not.toContain('target instanceof HTMLElement');
+    expect(dockSource).toContain('const HOVER_EXPAND_DELAY_MS = 220;');
+    expect(dockSource).toContain('function scheduleHoverExpand');
+    expect(dockSource).toContain('function cancelHoverExpand');
+    expect(dockSource).toContain("projectDocs?.requestSimpleModeDockAction('expand')");
+    expect(dockSource).toContain('onPointerEnter={scheduleHoverExpand}');
+    expect(dockSource).toContain('onPointerLeave={cancelHoverExpand}');
+    expect(dockSource).not.toContain('className="dock-action"');
   });
 
-  test('stops dock action pointer events before the shell drag handler sees them', async () => {
+  test('suppresses hover and click expansion while the dock strip is being dragged', async () => {
     const dockSource = await readFile('src/renderer/src/dock.tsx', 'utf-8');
+    const beginDragBody =
+      dockSource.match(/function beginDockDrag\(event: React\.PointerEvent<HTMLDivElement>\): void \{[\s\S]*?\n  \}/)?.[0] ?? '';
+    const endDragBody =
+      dockSource.match(/function endDockDrag\(event: React\.PointerEvent<HTMLDivElement>\): void \{[\s\S]*?\n  \}/)?.[0] ?? '';
 
-    expect(dockSource).toContain('function stopDockActionPointerEvent');
-    expect(dockSource).toContain('function requestDockActionFromPointerEvent');
-    expect(dockSource).toContain('function requestDockActionFromClick');
-    expect(dockSource.match(/onPointerDown=\{stopDockActionPointerEvent\}/g)).toHaveLength(3);
-    expect(dockSource.match(/onPointerUp=\{\(event\) => requestDockActionFromPointerEvent\(event, '/g)).toHaveLength(3);
-    expect(dockSource.match(/onClick=\{\(\) => requestDockActionFromClick\('/g)).toHaveLength(3);
+    expect(dockSource).toContain('const DRAG_EXPAND_SUPPRESSION_PX = 3;');
+    expect(beginDragBody).toContain('cancelHoverExpand();');
+    expect(endDragBody).toContain('const wasDragged = dragDistanceRef.current > DRAG_EXPAND_SUPPRESSION_PX;');
+    expect(endDragBody).toContain("if (event.type === 'pointerup' && !wasDragged)");
+    expect(endDragBody).toContain('requestExpand();');
   });
 
   test('uses a restrained professional visual system for normal and simple modes', async () => {
@@ -343,6 +371,7 @@ describe('renderer layout policy', () => {
     const mainSource = await readFile('src/main/index.ts', 'utf-8');
     const preloadSource = await readFile('src/preload/index.ts', 'utf-8');
     const onlinePreviewSource = await readFile('src/shared/onlinePreview.ts', 'utf-8');
+    const sessionServiceSource = await readFile('src/main/services/onlineDocumentSessionService.ts', 'utf-8');
     const styles = await readFile('src/renderer/src/styles.css', 'utf-8');
     const navigateHandler = mainSource.match(/authWindow\.webContents\.on\('did-navigate'[\s\S]*?\n  \}\);/)?.[0];
 
@@ -383,13 +412,13 @@ describe('renderer layout policy', () => {
     expect(mainSource).toContain('shouldOpenOnlineDocumentAuthWindow');
     expect(mainSource).toContain('setUserAgent(ONLINE_DOCUMENT_USER_AGENT)');
     expect(mainSource).toContain('sendOnlineDocumentAuthEvent');
-    expect(mainSource).toContain('persistOnlineDocumentSession');
-    expect(mainSource).toContain('session.fromPartition(ONLINE_DOCUMENT_WEBVIEW_PARTITION)');
-    expect(mainSource).toContain('onlineDocumentSession.cookies.flushStore()');
-    expect(mainSource).toContain('onlineDocumentSession.flushStorageData()');
-    expect(mainSource).not.toContain('clearStorageData');
-    expect(mainSource).toContain('syncDocumentUrlFromAuthWindow(url)');
-    expect(mainSource).toContain('finishAuthWindowAfterDocumentLoad(currentUrl)');
+    expect(mainSource).toContain('onlineDocumentSessionService.persist()');
+    expect(sessionServiceSource).toContain('session.fromPartition(ONLINE_DOCUMENT_WEBVIEW_PARTITION)');
+    expect(sessionServiceSource).toContain('onlineDocumentSession.cookies.flushStore()');
+    expect(sessionServiceSource).toContain('onlineDocumentSession.flushStorageData()');
+    expect(sessionServiceSource).toContain('onlineDocumentSession.clearStorageData');
+    expect(mainSource).toContain('verifyAuthenticationAfterDocumentLoad()');
+    expect(mainSource).toContain('verifyLoadedDocument(');
     expect(mainSource).toContain("type: 'auth-session-persisted'");
     expect(navigateHandler).not.toContain('authWindow.close()');
     expect(mainSource).toContain("type: 'auth-window-created'");

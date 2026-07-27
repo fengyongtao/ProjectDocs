@@ -14,6 +14,7 @@ import type {
   CancelAgentConversationRunInput,
   CreateAgentConversationInput,
   DeleteAgentConversationInput,
+  EditAgentConversationMessageInput,
   RenameAgentConversationInput,
   SendAgentConversationMessageInput,
   RenameDirectoryInput,
@@ -178,6 +179,40 @@ function createBrowserDemoApi(): ProjectDocsApi {
       conversation.updatedAt = nowIso();
       return conversation;
     },
+    editAgentConversationMessage: async (input: EditAgentConversationMessageInput) => {
+      const list = state.conversations.get(input.projectId) ?? [];
+      const index = list.findIndex((item: AgentConversation) => item.id === input.conversationId);
+      if (index === -1) {
+        throw new Error(`无法找到会话 ${input.conversationId}`);
+      }
+      const conversation = list[index];
+      const messageIndex = conversation.messages.findIndex((message) => message.id === input.messageId);
+      if (messageIndex >= 0) {
+        conversation.messages = conversation.messages.slice(0, messageIndex);
+      }
+      const now = nowIso();
+      conversation.messages.push(
+        {
+          id: createId('agent-message'),
+          role: 'user',
+          content: input.question,
+          createdAt: now,
+          status: 'completed'
+        },
+        {
+          id: createId('agent-message'),
+          role: 'assistant',
+          content: '当前演示环境暂不支持编辑重发，请在 Electron 客户端完成对话。',
+          createdAt: nowIso(),
+          status: 'completed'
+        }
+      );
+      conversation.messageCount = conversation.messages.length;
+      conversation.updatedAt = nowIso();
+      state.conversations.set(input.projectId, [...list.slice(0, index), conversation, ...list.slice(index + 1)]);
+      return conversation;
+    },
+    onAgentConversationUpdate: () => () => undefined,
     listProjects: async () => state.projects,
     createProject: async (_workspacePath, name) => {
       const createdAt = nowIso();
@@ -305,6 +340,11 @@ function createBrowserDemoApi(): ProjectDocsApi {
     setOnlineDocumentViewBounds: async () => undefined,
     setOnlineDocumentViewVisible: async () => undefined,
     hideOnlineDocumentView: async () => undefined,
+    clearOnlineDocumentSession: async () => ({
+      status: 'cleared',
+      platformId: null,
+      occurredAt: nowIso()
+    }),
     setSimpleModeDocked: async () => undefined,
     updateSimpleModeDockSnapshot: async () => undefined,
     getSimpleModeDockSnapshot: async () => ({

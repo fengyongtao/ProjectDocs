@@ -45,8 +45,8 @@ export function AgentRunSteps(props: {
           )}
           待办
         </span>
-        <span className="agent-todo-progress">
-          {completedCount}/{totalCount}
+        <span className="agent-todo-progress" aria-label={`已完成 ${completedCount}/${totalCount} 步`}>
+          {props.status === 'pending' ? `${completedCount}/${totalCount}` : `已完成 ${completedCount}/${totalCount}`}
         </span>
         {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
@@ -100,6 +100,7 @@ export function AgentViewedFiles(props: {
   sources: AgentSource[];
   status: AgentMessageStatus;
   onOpenDocument?: (documentId: string) => Promise<void>;
+  onLoginDocument?: (documentId: string) => Promise<void>;
 }): JSX.Element | null {
   const [isExpanded, setIsExpanded] = useState<boolean>(false);
 
@@ -135,6 +136,7 @@ export function AgentViewedFiles(props: {
               key={source.documentId}
               source={source}
               onOpenDocument={props.onOpenDocument}
+              onLoginDocument={props.onLoginDocument}
             />
           ))}
         </div>
@@ -146,12 +148,21 @@ export function AgentViewedFiles(props: {
 function ViewedFileItem(props: {
   source: AgentSource;
   onOpenDocument?: (documentId: string) => Promise<void>;
+  onLoginDocument?: (documentId: string) => Promise<void>;
 }): JSX.Element {
   const { source } = props;
+  const needsLogin = source.readStatus === 'login-required';
   const fileName = source.title || source.projectRelativePath.split('/').pop() || source.projectRelativePath;
   const filePath = source.projectRelativePath;
+  const loginHint = props.onLoginDocument
+    ? '需要登录：点击在内置浏览器中打开并登录，登录后重新提问'
+    : '需要登录：请在正常模式的内置浏览器预览中登录后重试';
 
   async function handleClick(): Promise<void> {
+    if (needsLogin && props.onLoginDocument) {
+      await props.onLoginDocument(source.documentId);
+      return;
+    }
     if (props.onOpenDocument) {
       await props.onOpenDocument(source.documentId);
     }
@@ -162,7 +173,7 @@ function ViewedFileItem(props: {
       className={`agent-file-item ${source.readStatus}`}
       type="button"
       onClick={() => void handleClick()}
-      title={filePath}
+      title={needsLogin ? source.reason ?? loginHint : filePath}
     >
       <span className="agent-file-icon">
         <FileText size={13} />
@@ -170,6 +181,7 @@ function ViewedFileItem(props: {
       <span className="agent-file-info">
         <span className="agent-file-name">{fileName}</span>
         <span className="agent-file-path">{filePath}</span>
+        {needsLogin && <span className="agent-file-login-hint">{loginHint}</span>}
       </span>
       <span className={`agent-file-status ${source.readStatus}`}>
         {sourceStatusLabel(source.readStatus)}

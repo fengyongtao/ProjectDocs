@@ -2,7 +2,7 @@ import type { BrowserWindowConstructorOptions, Rectangle } from 'electron';
 import { join } from 'node:path';
 
 export const SIMPLE_MODE_DOCK_BOUNDS = {
-  width: 52,
+  width: 14,
   height: 214
 } as const;
 
@@ -36,7 +36,8 @@ export function createSimpleModeDockWindowOptions(
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      webviewTag: false
+      webviewTag: false,
+      backgroundThrottling: false
     }
   };
 }

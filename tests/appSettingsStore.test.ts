@@ -22,10 +22,12 @@ describe('AppSettingsStore', () => {
       lastProjectId: null,
       layout: {
         sidebarWidth: 286,
+        agentPanelWidth: 400,
         sidebarOpen: true,
         documentDetailsOpen: true,
         inspectorOpen: true,
-        mode: 'simple'
+        mode: 'simple',
+        edgeSnapEnabled: true
       },
       hotkey: {
         enabled: true,
@@ -48,6 +50,7 @@ describe('AppSettingsStore', () => {
     expect(settings.layout.documentDetailsOpen).toBe(true);
     expect(settings.layout.inspectorOpen).toBe(true);
     expect(settings.layout.mode).toBe('simple');
+    expect(settings.layout.edgeSnapEnabled).toBe(true);
     expect(settings.hotkey.toggleWindowShortcut).toBe('CommandOrControl+Alt+D');
   });
 
@@ -69,22 +72,27 @@ describe('AppSettingsStore', () => {
     const settings = await store.updateSettings({
       layout: {
         sidebarWidth: 480,
+        agentPanelWidth: 520,
         sidebarOpen: false,
         documentDetailsOpen: false,
         inspectorOpen: false,
-        mode: 'simple'
+        mode: 'simple',
+        edgeSnapEnabled: false
       }
     });
 
     expect(settings.layout.sidebarWidth).toBe(480);
+    expect(settings.layout.agentPanelWidth).toBe(520);
     expect(settings.layout.sidebarOpen).toBe(false);
     expect(settings.layout.documentDetailsOpen).toBe(false);
     expect(settings.layout.inspectorOpen).toBe(false);
     expect(settings.layout.mode).toBe('simple');
+    expect(settings.layout.edgeSnapEnabled).toBe(false);
     await expect(readFile(settingsPath, 'utf-8')).resolves.toContain('"sidebarWidth": 480');
     await expect(readFile(settingsPath, 'utf-8')).resolves.toContain('"sidebarOpen": false');
     await expect(readFile(settingsPath, 'utf-8')).resolves.toContain('"documentDetailsOpen": false');
     await expect(readFile(settingsPath, 'utf-8')).resolves.toContain('"inspectorOpen": false');
     await expect(readFile(settingsPath, 'utf-8')).resolves.toContain('"mode": "simple"');
+    await expect(readFile(settingsPath, 'utf-8')).resolves.toContain('"edgeSnapEnabled": false');
   });
 });

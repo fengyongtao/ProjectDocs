@@ -71,6 +71,7 @@ export function AgentConversationList(props: {
             value={query}
             placeholder="搜索历史会话"
             aria-label="搜索历史会话"
+            autoFocus
             onChange={(event) => setQuery(event.target.value)}
           />
         </label>

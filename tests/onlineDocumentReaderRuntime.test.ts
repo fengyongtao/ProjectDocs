@@ -39,6 +39,12 @@ const electronMock = vi.hoisted(() => {
     readonly setPermissionCheckHandler = vi.fn((handler: PermissionCheckHandler | null) => {
       this.permissionCheckHandler = handler;
     });
+    readonly setDevicePermissionHandler = vi.fn();
+    readonly cookies = {
+      flushStore: vi.fn(async (): Promise<void> => undefined)
+    };
+    readonly flushStorageData = vi.fn();
+    readonly clearStorageData = vi.fn(async (): Promise<void> => undefined);
 
     emit(event: string, ...args: unknown[]): void {
       this.listeners.get(event)?.(...args);
@@ -46,12 +52,14 @@ const electronMock = vi.hoisted(() => {
 
     reset(): void {
       this.listeners.clear();
-      this.permissionRequestHandler = null;
-      this.permissionCheckHandler = null;
       this.on.mockClear();
       this.removeListener.mockClear();
       this.setPermissionRequestHandler.mockClear();
       this.setPermissionCheckHandler.mockClear();
+      this.setDevicePermissionHandler.mockClear();
+      this.cookies.flushStore.mockClear();
+      this.flushStorageData.mockClear();
+      this.clearStorageData.mockClear();
     }
   }
 
@@ -104,11 +112,17 @@ const electronMock = vi.hoisted(() => {
   return { MockBrowserWindow, runtime, sharedSession };
 });
 
-vi.mock('electron', () => ({ BrowserWindow: electronMock.MockBrowserWindow }));
+vi.mock('electron', () => ({
+  BrowserWindow: electronMock.MockBrowserWindow,
+  session: {
+    fromPartition: vi.fn(() => electronMock.sharedSession)
+  }
+}));
 
 import {
   ONLINE_DOCUMENT_LOAD_TIMEOUT_MS,
   ONLINE_DOCUMENT_TEXT_EXTRACTION_SCRIPT,
+  extractOnlineDocumentTextFromLoadedPage,
   readOnlineDocumentText
 } from '../src/main/services/onlineDocumentReader';
 
@@ -163,7 +177,7 @@ describe('onlineDocumentReader runtime', () => {
     expect(readerWindow.destroy).toHaveBeenCalledOnce();
   });
 
-  it('denies downloads and permissions only for the hidden reader webContents', async () => {
+  it('denies downloads for the hidden reader and permissions for the shared online session', async () => {
     electronMock.runtime.executeJavaScript = () => new Promise<never>(() => undefined);
     const controller = new AbortController();
     const resultPromise = readOnlineDocumentText(createOnlineDocument(), controller.signal);
@@ -193,14 +207,14 @@ describe('onlineDocumentReader runtime', () => {
       'media',
       previewPermissionResult
     );
-    expect(previewPermissionResult).toHaveBeenCalledWith(true);
+    expect(previewPermissionResult).toHaveBeenCalledWith(false);
     expect(electronMock.sharedSession.permissionCheckHandler?.(readerWindow.webContents)).toBe(false);
-    expect(electronMock.sharedSession.permissionCheckHandler?.(previewWebContents)).toBe(true);
+    expect(electronMock.sharedSession.permissionCheckHandler?.(previewWebContents)).toBe(false);
 
     controller.abort();
     await expect(resultPromise).rejects.toThrow('online document read cancelled');
-    expect(electronMock.sharedSession.permissionRequestHandler).toBeNull();
-    expect(electronMock.sharedSession.permissionCheckHandler).toBeNull();
+    expect(electronMock.sharedSession.permissionRequestHandler).not.toBeNull();
+    expect(electronMock.sharedSession.permissionCheckHandler).not.toBeNull();
     expect(electronMock.sharedSession.removeListener).toHaveBeenCalledWith(
       'will-download',
       expect.any(Function)
@@ -249,6 +263,104 @@ describe('onlineDocumentReader runtime', () => {
       readStatus: 'included'
     });
     expect(hashOnlyEvent.preventDefault).not.toHaveBeenCalled();
+  });
+
+  it('waits for SPA content that renders after the initial page load', async () => {
+    let extractionCalls = 0;
+    electronMock.runtime.executeJavaScript = async () => {
+      extractionCalls += 1;
+      return extractionCalls < 3
+        ? { text: '', title: '文档', hasPasswordField: false, canvasCount: 0, truncated: false }
+        : {
+            text: '这是延迟渲染出来的正文内容。'.repeat(20),
+            title: '文档',
+            hasPasswordField: false,
+            canvasCount: 0,
+            truncated: false
+          };
+    };
+
+    await expect(readOnlineDocumentText(createOnlineDocument())).resolves.toMatchObject({
+      readStatus: 'included'
+    });
+    expect(extractionCalls).toBeGreaterThanOrEqual(3);
+  }, 15_000);
+
+  it('does not treat documents that merely mention login keywords as expired sessions', async () => {
+    electronMock.runtime.executeJavaScript = async () => ({
+      text: `本规范描述了系统的登录流程与权限设计。${'详细内容说明。'.repeat(60)}`,
+      title: '登录流程设计文档',
+      hasPasswordField: false,
+      canvasCount: 0,
+      truncated: false
+    });
+
+    await expect(readOnlineDocumentText(createOnlineDocument())).resolves.toMatchObject({
+      readStatus: 'included'
+    });
+  });
+
+  it('still detects sparse login pages as expired sessions', async () => {
+    electronMock.runtime.executeJavaScript = async () => ({
+      text: '扫码登录 企业微信',
+      title: '登录',
+      hasPasswordField: false,
+      canvasCount: 0,
+      truncated: false
+    });
+
+    await expect(readOnlineDocumentText(createOnlineDocument())).resolves.toMatchObject({
+      readStatus: 'login-required'
+    });
+  }, 15_000);
+
+  it('reads from an already-loaded page only when the URL identity matches and content is real', async () => {
+    const createLoadedPage = (overrides: Record<string, unknown> = {}): never => ({
+      isDestroyed: () => false,
+      isLoading: () => false,
+      getURL: () => 'https://docs.example.com/document',
+      executeJavaScript: async () => ({
+        text: '预览页面里已经渲染好的正文内容。'.repeat(20),
+        title: '文档',
+        hasPasswordField: false,
+        canvasCount: 0,
+        truncated: false
+      }),
+      ...overrides
+    }) as never;
+
+    await expect(
+      extractOnlineDocumentTextFromLoadedPage(createLoadedPage(), 'https://docs.example.com/document')
+    ).resolves.toMatchObject({ readStatus: 'included' });
+
+    // A different registered document must not leak the loaded page's content.
+    await expect(
+      extractOnlineDocumentTextFromLoadedPage(createLoadedPage(), 'https://docs.example.com/another-document')
+    ).resolves.toBeNull();
+
+    // A login page in the preview falls back to the hidden reader (null).
+    await expect(
+      extractOnlineDocumentTextFromLoadedPage(
+        createLoadedPage({
+          executeJavaScript: async () => ({
+            text: '扫码登录 企业微信',
+            title: '登录',
+            hasPasswordField: false,
+            canvasCount: 0,
+            truncated: false
+          })
+        }),
+        'https://docs.example.com/document'
+      )
+    ).resolves.toBeNull();
+
+    // A page that is still loading is not trusted yet.
+    await expect(
+      extractOnlineDocumentTextFromLoadedPage(
+        createLoadedPage({ isLoading: () => true }),
+        'https://docs.example.com/document'
+      )
+    ).resolves.toBeNull();
   });
 
   it('reports extraction truncation without exposing signed query values after load failures', async () => {

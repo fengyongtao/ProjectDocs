@@ -211,6 +211,40 @@ export class AgentConversationStore {
     });
   }
 
+  /**
+   * Removes the message identified by `messageId` and every message after it, then
+   * resets the conversation to an idle state. Used by "edit and resend" so a reissued
+   * question rebuilds the trailing turn instead of appending duplicates.
+   */
+  async truncateFromMessage(input: {
+    projectId: string;
+    conversationId: string;
+    messageId: string;
+  }): Promise<AgentConversation> {
+    const projectId = requireSafeId(input.projectId, '项目 ID');
+    const conversationId = requireSafeId(input.conversationId, '会话 ID');
+    const messageId = requireNonEmptyString(input.messageId, '消息 ID');
+
+    return this.withWriteLock(projectId, conversationId, async () => {
+      const conversation = await this.readConversation(projectId, conversationId);
+      const index = conversation.messages.findIndex((message) => message.id === messageId);
+      if (index < 0) {
+        throw new AgentConversationStoreError('not-found', `无法找到要截断的会话消息：${messageId}`);
+      }
+      const messages = conversation.messages.slice(0, index);
+      const truncated: AgentConversation = {
+        ...conversation,
+        status: 'idle',
+        messages,
+        messageCount: messages.length,
+        updatedAt: new Date().toISOString()
+      };
+      delete truncated.lastError;
+      await writeConversationAtomically(this.conversationFilePath(projectId, conversationId), truncated);
+      return cloneConversation(truncated);
+    });
+  }
+
   private async readConversation(projectId: string, conversationId: string): Promise<AgentConversation> {
     const filePath = this.conversationFilePath(projectId, conversationId);
     let serialized: string;

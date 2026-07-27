@@ -269,6 +269,97 @@ describe('AgentConversationService', () => {
     expect(serialized).not.toContain('文档正文不应持久化');
     expect(serialized).toContain('检查存储边界');
   });
+
+  it('streams assistant tokens into the pending message and pushes them through onUpdate', async () => {
+    const runAgent: typeof askProjectAgent = async (_details, _input, _config, dependencies = {}) => {
+      dependencies.onToken?.('部分');
+      dependencies.onToken?.('回答');
+      return createAnswer();
+    };
+    const service = new AgentConversationService(store, runAgent);
+    const conversation = await service.create({ projectId: 'project-1', contextSelections: [] });
+
+    const streamedContents: string[] = [];
+    const completed = await service.sendMessage(
+      { projectId: 'project-1', conversationId: conversation.id, question: '流式问题' },
+      {
+        ...createRunContext(),
+        onUpdate: (updated) => {
+          streamedContents.push(updated.messages.at(-1)?.content ?? '');
+        }
+      }
+    );
+
+    // The first streamed delta reaches the renderer before the run resolves.
+    expect(streamedContents.some((content) => content.startsWith('部分'))).toBe(true);
+    // The authoritative answer overwrites the interim streamed text once complete.
+    expect(completed.messages.at(-1)?.content).toBe('只支持项目内问答');
+  });
+
+  it('edits a user message by truncating from it and re-running the query', async () => {
+    const questionsAsked: string[] = [];
+    const runAgent: typeof askProjectAgent = async (_details, input) => {
+      questionsAsked.push(input.question);
+      return createAnswer();
+    };
+    const service = new AgentConversationService(store, runAgent);
+    const conversation = await service.create({ projectId: 'project-1', contextSelections: [] });
+
+    await service.sendMessage(
+      { projectId: 'project-1', conversationId: conversation.id, question: '第一个问题' },
+      createRunContext()
+    );
+    await service.sendMessage(
+      { projectId: 'project-1', conversationId: conversation.id, question: '第二个问题' },
+      createRunContext()
+    );
+    const afterTwoTurns = await service.get('project-1', conversation.id);
+    const secondUserMessage = afterTwoTurns.messages.find(
+      (message) => message.role === 'user' && message.content === '第二个问题'
+    );
+    expect(secondUserMessage).toBeDefined();
+
+    const edited = await service.editMessage(
+      {
+        projectId: 'project-1',
+        conversationId: conversation.id,
+        messageId: secondUserMessage!.id,
+        question: '修改后的第二个问题'
+      },
+      createRunContext()
+    );
+
+    expect(edited.messages.map((message) => message.content)).toEqual([
+      '第一个问题',
+      '只支持项目内问答',
+      '修改后的第二个问题',
+      '只支持项目内问答'
+    ]);
+    expect(questionsAsked).toEqual(['第一个问题', '第二个问题', '修改后的第二个问题']);
+  });
+
+  it('refuses to edit an assistant message', async () => {
+    const service = new AgentConversationService(store, async () => createAnswer());
+    const conversation = await service.create({ projectId: 'project-1', contextSelections: [] });
+    const sent = await service.sendMessage(
+      { projectId: 'project-1', conversationId: conversation.id, question: '只支持编辑用户问题' },
+      createRunContext()
+    );
+    const assistantMessage = sent.messages.find((message) => message.role === 'assistant');
+    expect(assistantMessage).toBeDefined();
+
+    await expect(
+      service.editMessage(
+        {
+          projectId: 'project-1',
+          conversationId: conversation.id,
+          messageId: assistantMessage!.id,
+          question: '试图编辑助手回答'
+        },
+        createRunContext()
+      )
+    ).rejects.toThrow('只能编辑自己发送的问题');
+  });
 });
 
 function createRunContext() {

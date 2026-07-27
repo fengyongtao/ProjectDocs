@@ -65,6 +65,8 @@ import {
 } from './directoryTreePresentation';
 import { acceleratorFromKeyboardEvent } from './shortcutCapture';
 import {
+  AGENT_PANEL_WIDTH_MAX,
+  AGENT_PANEL_WIDTH_MIN,
   DEFAULT_LAYOUT_SETTINGS,
   SIDEBAR_WIDTH_MAX,
   SIDEBAR_WIDTH_MIN,
@@ -203,6 +205,7 @@ function App(): JSX.Element {
   const [isSettingsDialogOpen, setIsSettingsDialogOpen] = useState<boolean>(false);
   const [settingsShortcutDraft, setSettingsShortcutDraft] = useState<string>('CommandOrControl+Alt+D');
   const [settingsLayoutModeDraft, setSettingsLayoutModeDraft] = useState<AppLayoutMode>(DEFAULT_LAYOUT_SETTINGS.mode);
+  const [settingsEdgeSnapDraft, setSettingsEdgeSnapDraft] = useState<boolean>(DEFAULT_LAYOUT_SETTINGS.edgeSnapEnabled);
   const [settingsDialogError, setSettingsDialogError] = useState<string | null>(null);
   const [isSettingsDialogSubmitting, setIsSettingsDialogSubmitting] = useState<boolean>(false);
   const [agentSettings, setAgentSettings] = useState<AgentSettings>({
@@ -221,6 +224,7 @@ function App(): JSX.Element {
   const [activeAgentConversation, setActiveAgentConversation] = useState<AgentConversation | null>(null);
   const [isAgentConversationLoading, setIsAgentConversationLoading] = useState<boolean>(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(DEFAULT_LAYOUT_SETTINGS.sidebarWidth);
+  const [agentPanelWidth, setAgentPanelWidth] = useState<number>(DEFAULT_LAYOUT_SETTINGS.agentPanelWidth);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(DEFAULT_LAYOUT_SETTINGS.sidebarOpen);
   const [documentDetailsOpen, setDocumentDetailsOpen] = useState<boolean>(
     DEFAULT_LAYOUT_SETTINGS.documentDetailsOpen
@@ -228,9 +232,11 @@ function App(): JSX.Element {
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(DEFAULT_LAYOUT_SETTINGS.inspectorOpen);
   const [isSimpleModeDocked, setIsSimpleModeDocked] = useState<boolean>(false);
   const [isSidebarResizing, setIsSidebarResizing] = useState<boolean>(false);
+  const [isAgentPanelResizing, setIsAgentPanelResizing] = useState<boolean>(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const dockActionHandlerRef = useRef<(action: SimpleModeDockAction) => void>(() => undefined);
   const activeAgentConversationIdsRef = useRef<Map<string, string>>(new Map<string, string>());
+  const agentAutoCreateProjectRef = useRef<string | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
   const agentWorkspaceRequestEpochRef = useRef<number>(0);
   const isSimpleMode = settings.layout.mode === 'simple';
@@ -268,6 +274,8 @@ function App(): JSX.Element {
 
   useEffect(() => {
     const projectId = activeProject?.project.id;
+    // Reset the auto-create guard so returning to a still-empty project can open a fresh chat.
+    agentAutoCreateProjectRef.current = null;
     if (!projectId) {
       agentWorkspaceRequestEpochRef.current += 1;
       setAgentConversations([]);
@@ -304,6 +312,35 @@ function App(): JSX.Element {
     isAgentConversationLoading
   ]);
 
+  // Opening the assistant should land the user straight in a usable chat box. When the
+  // project already has conversations, loadAgentWorkspace has opened the most recent one;
+  // here we only cover the "no history at all" case by creating a fresh conversation. We
+  // deliberately skip the context-change state (conversations exist but none is active) so
+  // switching context still starts a new conversation on the next question.
+  useEffect(() => {
+    if (!isAgentPanelOpen) {
+      return;
+    }
+    const projectId = activeProject?.project.id;
+    if (!projectId || isAgentConversationLoading) {
+      return;
+    }
+    if (agentConversations.length > 0 || activeAgentConversation) {
+      return;
+    }
+    if (agentAutoCreateProjectRef.current === projectId) {
+      return;
+    }
+    agentAutoCreateProjectRef.current = projectId;
+    void createAgentConversationForCurrentContext();
+  }, [
+    isAgentPanelOpen,
+    activeProject?.project.id,
+    isAgentConversationLoading,
+    agentConversations,
+    activeAgentConversation
+  ]);
+
   const isOnlineNativePreviewActive =
     !isProjectListOpen &&
     !searchQuery &&
@@ -330,6 +367,18 @@ function App(): JSX.Element {
   useEffect(() => {
     return projectDocs.onSimpleModeDockAction((action) => {
       dockActionHandlerRef.current(action);
+    });
+  }, []);
+
+  useEffect(() => {
+    return projectDocs.onAgentConversationUpdate((event) => {
+      const incoming = event.conversation;
+      if (incoming.projectId !== activeProjectIdRef.current) {
+        return;
+      }
+      setActiveAgentConversation((current) =>
+        current && current.id === incoming.id ? incoming : current
+      );
     });
   }, []);
 
@@ -452,10 +501,47 @@ function App(): JSX.Element {
     };
   }, [isSidebarResizing]);
 
+  useEffect(() => {
+    if (!isAgentPanelResizing) {
+      return;
+    }
+
+    document.body.classList.add('sidebar-resizing');
+
+    // 智能问答面板靠右：宽度 = 窗口右缘到指针的距离，再扣去 48px 右侧工具栏。
+    const updateAgentPanelWidth = (clientX: number): number => {
+      const nextWidth = sanitizeLayoutSettings({
+        agentPanelWidth: window.innerWidth - clientX - 48
+      }).agentPanelWidth;
+      setAgentPanelWidth(nextWidth);
+      return nextWidth;
+    };
+
+    const handleMouseMove = (event: MouseEvent): void => {
+      updateAgentPanelWidth(event.clientX);
+    };
+
+    const handleMouseUp = (event: MouseEvent): void => {
+      const nextWidth = updateAgentPanelWidth(event.clientX);
+      setIsAgentPanelResizing(false);
+      void persistAgentPanelWidth(nextWidth);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp, { once: true });
+
+    return () => {
+      document.body.classList.remove('sidebar-resizing');
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isAgentPanelResizing]);
+
   function applySettings(nextSettings: WorkspaceSettings): void {
     const nextLayout = sanitizeLayoutSettings(nextSettings.layout);
     setSettings({ ...nextSettings, layout: nextLayout });
     setSidebarWidth(nextLayout.sidebarWidth);
+    setAgentPanelWidth(nextLayout.agentPanelWidth);
     setSidebarOpen(nextLayout.sidebarOpen);
     setDocumentDetailsOpen(nextLayout.documentDetailsOpen);
     setInspectorOpen(nextLayout.inspectorOpen);
@@ -542,6 +628,7 @@ function App(): JSX.Element {
     await ensureSimpleModeExpanded();
     setSettingsShortcutDraft(settings.hotkey.toggleWindowShortcut);
     setSettingsLayoutModeDraft(settings.layout.mode);
+    setSettingsEdgeSnapDraft(settings.layout.edgeSnapEnabled);
     setAgentProviderDraft(agentSettings.provider);
     setAgentBaseUrlDraft(agentSettings.baseUrl);
     setAgentModelDraft(agentSettings.model);
@@ -558,6 +645,7 @@ function App(): JSX.Element {
     setSettingsDialogError(null);
     setSettingsShortcutDraft(settings.hotkey.toggleWindowShortcut);
     setSettingsLayoutModeDraft(settings.layout.mode);
+    setSettingsEdgeSnapDraft(settings.layout.edgeSnapEnabled);
     setAgentProviderDraft(agentSettings.provider);
     setAgentBaseUrlDraft(agentSettings.baseUrl);
     setAgentModelDraft(agentSettings.model);
@@ -593,7 +681,8 @@ function App(): JSX.Element {
       const nextSettings = await projectDocs.updateLayout(
         sanitizeLayoutSettings({
           ...settings.layout,
-          mode: settingsLayoutModeDraft
+          mode: settingsLayoutModeDraft,
+          edgeSnapEnabled: settingsEdgeSnapDraft
         })
       );
       const nextAgentSettings = await projectDocs.updateAgentSettings({
@@ -606,6 +695,7 @@ function App(): JSX.Element {
       applyAgentSettings(nextAgentSettings);
       setSettingsShortcutDraft(nextSettings.hotkey.toggleWindowShortcut);
       setSettingsLayoutModeDraft(nextSettings.layout.mode);
+      setSettingsEdgeSnapDraft(nextSettings.layout.edgeSnapEnabled);
       setErrorMessage(null);
       setIsSettingsDialogOpen(false);
     } catch (error) {
@@ -695,11 +785,15 @@ function App(): JSX.Element {
   }
 
   async function createAgentConversation(): Promise<void> {
-    await createAgentConversationForCurrentContext();
+    // Reset context to "whole project" when starting a fresh conversation,
+    // so each new chat begins with a clean slate.
+    setAgentContextSelections([]);
+    await createAgentConversationForCurrentContext(undefined, []);
   }
 
   async function createAgentConversationForCurrentContext(
-    existingRequest?: AgentWorkspaceRequestToken
+    existingRequest?: AgentWorkspaceRequestToken,
+    contextOverride?: AgentContextSelection[]
   ): Promise<AgentConversation> {
     if (!activeProject) throw new Error('请先打开一个项目');
     const projectId = activeProject.project.id;
@@ -708,7 +802,7 @@ function App(): JSX.Element {
     try {
       const conversation = await projectDocs.createAgentConversation({
         projectId,
-        contextSelections: agentContextSelections
+        contextSelections: contextOverride ?? agentContextSelections
       });
       const conversations = await projectDocs.listAgentConversations(projectId);
       if (isCurrentAgentWorkspaceRequest(request)) {
@@ -819,6 +913,31 @@ function App(): JSX.Element {
     }
   }
 
+  async function editAgentConversationQuestion(messageId: string, question: string): Promise<void> {
+    if (!activeProject || !activeAgentConversation) throw new Error('请先打开一个会话');
+    const projectId = activeProject.project.id;
+    const conversationId = activeAgentConversation.id;
+    const request = beginAgentWorkspaceRequest(projectId);
+    try {
+      const completed = await projectDocs.editAgentConversationMessage({
+        projectId,
+        conversationId,
+        messageId,
+        question
+      });
+      const conversations = await projectDocs.listAgentConversations(projectId);
+      if (isCurrentAgentWorkspaceRequest(request)) {
+        setActiveAgentConversation((current) => current?.id === completed.id ? completed : current);
+        setAgentConversations(conversations);
+      }
+    } catch (error) {
+      if (isCurrentAgentWorkspaceRequest(request)) {
+        await refreshRunningAgentConversation(projectId, conversationId, request);
+      }
+      throw error;
+    }
+  }
+
   async function cancelAgentConversationRun(): Promise<void> {
     if (!activeProject || !activeAgentConversation) return;
     const projectId = activeProject.project.id;
@@ -877,16 +996,22 @@ function App(): JSX.Element {
     await persistLayout({ sidebarWidth: width });
   }
 
+  async function persistAgentPanelWidth(width: number): Promise<void> {
+    await persistLayout({ agentPanelWidth: width });
+  }
+
   async function persistLayout(update: Partial<AppLayoutSettings>): Promise<void> {
     const nextLayout = sanitizeLayoutSettings({
       ...settings.layout,
       sidebarWidth,
+      agentPanelWidth,
       sidebarOpen,
       documentDetailsOpen,
       inspectorOpen,
       ...update
     });
     setSidebarWidth(nextLayout.sidebarWidth);
+    setAgentPanelWidth(nextLayout.agentPanelWidth);
     setSidebarOpen(nextLayout.sidebarOpen);
     setDocumentDetailsOpen(nextLayout.documentDetailsOpen);
     setInspectorOpen(nextLayout.inspectorOpen);
@@ -980,6 +1105,18 @@ function App(): JSX.Element {
       setRecentlyAddedTreeItems(null);
       setSearchQuery('');
       setErrorMessage(null);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function refreshProject(): Promise<void> {
+    if (!activeProject) {
+      return;
+    }
+    try {
+      const details = await projectDocs.openProject(activeProject.project.id);
+      applyProjectDetails(details);
     } catch (error) {
       showError(error);
     }
@@ -1793,8 +1930,11 @@ function App(): JSX.Element {
   }, [activeProject]);
 
   const workbenchStyle = useMemo(
-    () => ({ '--sidebar-width': `${sidebarWidth}px` }) as React.CSSProperties,
-    [sidebarWidth]
+    () => ({
+      '--sidebar-width': `${sidebarWidth}px`,
+      '--agent-panel-width': `${agentPanelWidth}px`
+    }) as React.CSSProperties,
+    [agentPanelWidth, sidebarWidth]
   );
   const workbenchClassName = useMemo(
     () =>
@@ -1825,6 +1965,20 @@ function App(): JSX.Element {
     void persistSidebarWidth(nextWidth);
   }
 
+  function resizeAgentPanelWithKeyboard(event: React.KeyboardEvent<HTMLDivElement>): void {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
+      return;
+    }
+
+    event.preventDefault();
+    // 面板在右侧：向左拖拽分隔线会加宽面板。
+    const direction = event.key === 'ArrowLeft' ? 1 : -1;
+    const step = event.shiftKey ? 40 : 16;
+    const nextWidth = sanitizeLayoutSettings({ agentPanelWidth: agentPanelWidth + direction * step }).agentPanelWidth;
+    setAgentPanelWidth(nextWidth);
+    void persistAgentPanelWidth(nextWidth);
+  }
+
   function renderSettingsDialog(): JSX.Element | null {
     if (!isSettingsDialogOpen) {
       return null;
@@ -1835,6 +1989,7 @@ function App(): JSX.Element {
         settings={settings}
         shortcutDraft={settingsShortcutDraft}
         layoutModeDraft={settingsLayoutModeDraft}
+        edgeSnapEnabledDraft={settingsEdgeSnapDraft}
         agentSettings={agentSettings}
         agentProviderDraft={agentProviderDraft}
         agentBaseUrlDraft={agentBaseUrlDraft}
@@ -1848,6 +2003,10 @@ function App(): JSX.Element {
         }}
         onLayoutModeChange={(value) => {
           setSettingsLayoutModeDraft(value);
+          setSettingsDialogError(null);
+        }}
+        onEdgeSnapEnabledChange={(value) => {
+          setSettingsEdgeSnapDraft(value);
           setSettingsDialogError(null);
         }}
         onAgentProviderChange={(provider) => {
@@ -1926,18 +2085,20 @@ function App(): JSX.Element {
             {activeProject.project.name}
           </div>
           <div className="simple-mode-actions">
-            <button
-              className={isSimpleModeDocked ? 'rail-button dock-toggle-button dock-toggle-button-expanded active' : 'rail-button dock-toggle-button dock-toggle-button-expanded'}
-              type="button"
-              title="贴边隐藏"
-              aria-label="贴边隐藏"
-              aria-pressed={isSimpleModeDocked}
-              onClick={() => {
-                void setSimpleModeDockedState(true);
-              }}
-            >
-              <ChevronRight size={18} />
-            </button>
+            {settings.layout.edgeSnapEnabled && (
+              <button
+                className={isSimpleModeDocked ? 'rail-button dock-toggle-button dock-toggle-button-expanded active' : 'rail-button dock-toggle-button dock-toggle-button-expanded'}
+                type="button"
+                title="贴边隐藏"
+                aria-label="贴边隐藏"
+                aria-pressed={isSimpleModeDocked}
+                onClick={() => {
+                  void setSimpleModeDockedState(true);
+                }}
+              >
+                <ChevronRight size={18} />
+              </button>
+            )}
             <button
               className={isProjectListOpen ? 'rail-button active' : 'rail-button'}
               type="button"
@@ -2005,12 +2166,14 @@ function App(): JSX.Element {
               onOpenSettings={openSettingsDialog}
               onRemoveContext={removeAgentContext}
               onResetContext={resetAgentContext}
+              onAddContext={addAgentContext}
               onOpenDocument={openDocument}
               onCreateConversation={createAgentConversation}
               onSelectConversation={selectAgentConversation}
               onRenameConversation={renameAgentConversation}
               onDeleteConversation={deleteAgentConversation}
               onSend={sendAgentConversationQuestion}
+              onEditMessage={editAgentConversationQuestion}
               onCancel={cancelAgentConversationRun}
               onRefresh={refreshAgentConversations}
               onUpdateModel={async (input) => {
@@ -2212,15 +2375,26 @@ function App(): JSX.Element {
             <aside id={SIDEBAR_PANEL_ID} className="sidebar">
               <div className="sidebar-header">
                 <div className="project-name">{activeProject.project.name}</div>
-                <button
-                  className="icon-button panel-toggle-button"
-                  type="button"
-                  title="最小化目录"
-                  aria-label="最小化目录"
-                  onClick={() => setSidebarPanelOpen(false)}
-                >
-                  <PanelLeftClose size={16} />
-                </button>
+                <div className="sidebar-header-actions">
+                  <button
+                    className="icon-button"
+                    type="button"
+                    title="刷新目录"
+                    aria-label="刷新目录"
+                    onClick={refreshProject}
+                  >
+                    <RotateCcw size={14} />
+                  </button>
+                  <button
+                    className="icon-button panel-toggle-button"
+                    type="button"
+                    title="最小化目录"
+                    aria-label="最小化目录"
+                    onClick={() => setSidebarPanelOpen(false)}
+                  >
+                    <PanelLeftClose size={16} />
+                  </button>
+                </div>
               </div>
               <DirectoryTree
                 nodes={activeProject.treeNodes}
@@ -2416,7 +2590,28 @@ function App(): JSX.Element {
           </aside>
         )}
         {isAgentPanelOpen && (
-          <AgentPanel
+          <>
+            <div
+              className={isAgentPanelResizing ? 'agent-panel-resizer active' : 'agent-panel-resizer'}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整右侧智能问答栏宽度"
+              aria-valuemin={AGENT_PANEL_WIDTH_MIN}
+              aria-valuemax={AGENT_PANEL_WIDTH_MAX}
+              aria-valuenow={agentPanelWidth}
+              aria-valuetext={`${agentPanelWidth} 像素`}
+              tabIndex={0}
+              onMouseDown={(event) => {
+                event.preventDefault();
+                setIsAgentPanelResizing(true);
+              }}
+              onDoubleClick={() => {
+                setAgentPanelWidth(DEFAULT_LAYOUT_SETTINGS.agentPanelWidth);
+                void persistAgentPanelWidth(DEFAULT_LAYOUT_SETTINGS.agentPanelWidth);
+              }}
+              onKeyDown={resizeAgentPanelWithKeyboard}
+            />
+            <AgentPanel
             projectDetails={activeProject}
             contextSelections={agentContextSelections}
             settings={agentSettings}
@@ -2427,15 +2622,19 @@ function App(): JSX.Element {
             onOpenSettings={openSettingsDialog}
             onRemoveContext={removeAgentContext}
             onResetContext={resetAgentContext}
+            onAddContext={addAgentContext}
             onOpenDocument={openDocument}
+            onLoginDocument={selectDocument}
             onCreateConversation={createAgentConversation}
             onSelectConversation={selectAgentConversation}
             onRenameConversation={renameAgentConversation}
             onDeleteConversation={deleteAgentConversation}
             onSend={sendAgentConversationQuestion}
+            onEditMessage={editAgentConversationQuestion}
             onCancel={cancelAgentConversationRun}
             onRefresh={refreshAgentConversations}
-          />
+            />
+          </>
         )}
         <aside className="right-rail" aria-label="右侧面板">
           <button
@@ -2857,6 +3056,7 @@ function SettingsDialog(props: {
   settings: WorkspaceSettings;
   shortcutDraft: string;
   layoutModeDraft: AppLayoutMode;
+  edgeSnapEnabledDraft: boolean;
   agentSettings: AgentSettings;
   agentProviderDraft: AgentProviderType;
   agentBaseUrlDraft: string;
@@ -2866,6 +3066,7 @@ function SettingsDialog(props: {
   isSubmitting: boolean;
   onShortcutChange: (value: string) => void;
   onLayoutModeChange: (value: AppLayoutMode) => void;
+  onEdgeSnapEnabledChange: (value: boolean) => void;
   onAgentProviderChange: (value: AgentProviderType) => void;
   onAgentBaseUrlChange: (value: string) => void;
   onAgentModelChange: (value: string) => void;
@@ -3007,6 +3208,35 @@ function SettingsDialog(props: {
               onClick={() => updateLayoutModeDraft('simple')}
             >
               简易模式
+            </button>
+          </div>
+        </section>
+
+        <section className="settings-section">
+          <div className="settings-section-title">屏幕边缘吸附</div>
+          <div className="settings-section-description">
+            开启后，简易模式窗口失去焦点时会收起为屏幕边缘的细条，鼠标悬停即可平滑展开。
+          </div>
+          <div className="settings-segmented" role="radiogroup" aria-label="屏幕边缘吸附">
+            <button
+              className={props.edgeSnapEnabledDraft ? 'settings-segment active' : 'settings-segment'}
+              type="button"
+              role="radio"
+              aria-checked={props.edgeSnapEnabledDraft}
+              disabled={props.isSubmitting}
+              onClick={() => props.onEdgeSnapEnabledChange(true)}
+            >
+              开启
+            </button>
+            <button
+              className={props.edgeSnapEnabledDraft ? 'settings-segment' : 'settings-segment active'}
+              type="button"
+              role="radio"
+              aria-checked={!props.edgeSnapEnabledDraft}
+              disabled={props.isSubmitting}
+              onClick={() => props.onEdgeSnapEnabledChange(false)}
+            >
+              关闭
             </button>
           </div>
         </section>
@@ -3855,6 +4085,8 @@ function OnlineDocumentNativeView(props: { preview: DocumentPreview }): JSX.Elem
   const [onlineDocumentUrl, setOnlineDocumentUrl] = useState<string>(props.preview.url ?? '');
   const [webviewStatus, setWebviewStatus] = useState<string>('准备加载在线文档');
   const [lastOnlineDocumentAuthEvent, setLastOnlineDocumentAuthEvent] = useState<OnlineDocumentAuthEvent | null>(null);
+  const [isClearingSession, setIsClearingSession] = useState<boolean>(false);
+  const [isClearConfirmationOpen, setIsClearConfirmationOpen] = useState<boolean>(false);
   const onlineDocumentShellRef = useRef<HTMLDivElement | null>(null);
   const onlineDocumentHostRef = useRef<HTMLDivElement | null>(null);
 
@@ -3955,6 +4187,52 @@ function OnlineDocumentNativeView(props: { preview: DocumentPreview }): JSX.Elem
     await projectDocs.setOnlineDocumentViewBounds(bounds);
   }
 
+  async function reloadOriginalDocument(): Promise<void> {
+    const targetUrl = props.preview.url;
+    if (!targetUrl) {
+      return;
+    }
+
+    setOnlineDocumentUrl(targetUrl);
+    setWebviewStatus(`正在重新加载：${toDisplayUrl(targetUrl)}`);
+    await syncOnlineDocumentViewBounds(targetUrl, true);
+  }
+
+  async function openClearLoginConfirmation(): Promise<void> {
+    setIsClearConfirmationOpen(true);
+    await projectDocs.setOnlineDocumentViewVisible(false);
+  }
+
+  async function closeClearLoginConfirmation(): Promise<void> {
+    setIsClearConfirmationOpen(false);
+    if (onlineDocumentUrl) {
+      await syncOnlineDocumentViewBounds(onlineDocumentUrl, true);
+    }
+  }
+
+  async function clearLoginSession(): Promise<void> {
+    const targetUrl = props.preview.url;
+    if (!targetUrl) {
+      return;
+    }
+
+    setIsClearConfirmationOpen(false);
+    setIsClearingSession(true);
+    try {
+      await projectDocs.clearOnlineDocumentSession(targetUrl);
+      setLastOnlineDocumentAuthEvent(null);
+      setWebviewStatus('登录状态已清除，重新加载后需要再次登录');
+      await reloadOriginalDocument();
+    } catch (error) {
+      setWebviewStatus(error instanceof Error ? error.message : '清除登录状态失败');
+      if (onlineDocumentUrl) {
+        await syncOnlineDocumentViewBounds(onlineDocumentUrl, true);
+      }
+    } finally {
+      setIsClearingSession(false);
+    }
+  }
+
   return (
     <div ref={onlineDocumentShellRef} className="online-document-shell">
       <div className="online-document-status">
@@ -3965,8 +4243,36 @@ function OnlineDocumentNativeView(props: { preview: DocumentPreview }): JSX.Elem
             {formatOnlineDocumentAuthEvent(lastOnlineDocumentAuthEvent)}
           </small>
         )}
+        <div className="online-document-status-actions">
+          <button type="button" onClick={() => void reloadOriginalDocument()}>
+            重新加载
+          </button>
+          <button
+            type="button"
+            disabled={isClearingSession}
+            onClick={() => void openClearLoginConfirmation()}
+          >
+            {isClearingSession ? '正在清除' : '退出登录'}
+          </button>
+        </div>
       </div>
       <div ref={onlineDocumentHostRef} className="online-document-native-host" aria-label={props.preview.title} />
+      {isClearConfirmationOpen && (
+        <div className="online-document-confirmation-backdrop">
+          <div className="online-document-confirmation" role="dialog" aria-modal="true" aria-labelledby="clear-login-title">
+            <strong id="clear-login-title">退出在线文档账号</strong>
+            <p>将清除当前平台保存在本机的登录状态。重新查看该平台文档时，需要再次登录。</p>
+            <div>
+              <button type="button" onClick={() => void closeClearLoginConfirmation()}>
+                取消
+              </button>
+              <button type="button" className="danger" onClick={() => void clearLoginSession()}>
+                确认退出
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -4002,8 +4308,14 @@ function formatOnlineDocumentAuthEvent(event: OnlineDocumentAuthEvent): string {
       return `企业微信认证窗口已跳转${target}`;
     case 'auth-window-loaded':
       return `企业微信认证页面已加载${target}`;
+    case 'auth-verification-started':
+      return `正在验证原始在线文档${event.url ? `：${toDisplayUrl(event.url)}` : ''}`;
     case 'auth-session-persisted':
       return `企业微信登录状态已保存${target}`;
+    case 'auth-failed':
+      return event.reason ?? '在线文档认证失败';
+    case 'auth-session-cleared':
+      return '在线文档登录状态已清除';
     case 'auth-window-closed':
       return `企业微信认证窗口已关闭${target}`;
   }

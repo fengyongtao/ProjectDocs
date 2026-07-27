@@ -7,18 +7,18 @@ import {
 } from '../src/main/simpleModeDockWindow';
 
 describe('simple mode dock window', () => {
-  test('uses a fixed frameless utility window for the dock strip', () => {
+  test('uses a fixed frameless utility window for the narrow dock strip', () => {
     const options = createSimpleModeDockWindowOptions('C:/app/out/main', 'preload/index.mjs');
 
     expect(SIMPLE_MODE_DOCK_BOUNDS).toEqual({
-      width: 52,
+      width: 14,
       height: 214
     });
-    expect(options.width).toBe(52);
+    expect(options.width).toBe(14);
     expect(options.height).toBe(214);
-    expect(options.minWidth).toBe(52);
+    expect(options.minWidth).toBe(14);
     expect(options.minHeight).toBe(214);
-    expect(options.maxWidth).toBe(52);
+    expect(options.maxWidth).toBe(14);
     expect(options.maxHeight).toBe(214);
     expect(options.frame).toBe(false);
     expect(options.resizable).toBe(false);
@@ -29,6 +29,7 @@ describe('simple mode dock window', () => {
     expect(options.skipTaskbar).toBe(true);
     expect(options.show).toBe(false);
     expect(options.webPreferences?.preload).toContain('preload');
+    expect(options.webPreferences?.backgroundThrottling).toBe(false);
   });
 
   test('positions the dock strip on the left edge of the current display work area', () => {
@@ -40,7 +41,7 @@ describe('simple mode dock window', () => {
     expect(bounds).toEqual({
       x: 10,
       y: 606,
-      width: 52,
+      width: 14,
       height: 214
     });
   });

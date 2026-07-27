@@ -102,9 +102,11 @@ Electron userData/
 - `AgentAnswer`：保存模型回答、本轮实际证据来源、上下文截断状态、遗漏文档数量和运行步骤。
 - `AgentSource`：保存来源文档 ID、标题、项目内路径或 URL、来源类型、正文读取状态、是否包含正文及降级原因。
 - `AgentSourceReadStatus`：包含 `included`、`metadata-only`、`login-required`、`unsupported`、`timeout` 和 `failed`。
+- `OnlineDocumentAuthEvent`：表达认证窗口创建、导航、原文档验证、登录态持久化、失败、清理和关闭事件；URL 只保留 origin 与 pathname，不携带用户信息、查询参数或片段。
+- `OnlineDocumentAuthState`：表达当前平台登录态清理结果，不保存 Cookie、令牌或账号信息。
 
 渲染层通过 `ProjectDocsApi` 调用会话的 list/create/get/rename/delete/send/cancel 接口。模型历史由主进程从会话文件生成，最多取最近 12 条已完成消息且总计不超过 40,000 字符，渲染层不再负责提交正式历史。主页面使用项目 ID 和单调请求序号校验每次异步结果，旧项目或旧会话响应不得覆盖当前界面。
 
-正式运行链为：渲染页面 → preload 安全桥 → 主进程会话服务 → 上下文校验 → 工具型文档查询循环 → 本地内容读取或在线正文读取 → OpenAI-compatible 模型 API → 持久化回答、来源和步骤。模型首轮不接收项目正文，只能调用 `list_context_documents`、`search_documents`、`search_document_content` 和 `read_document` 四个只读工具；所有工具参数在主进程校验。本地项目文件同时校验规范化路径与 `realpath` 边界；模型和历史使用移除用户信息、查询参数及片段的展示 URL，完整登记 URL 只留在当前读取任务内存。在线正文读取复用 `persist:project-docs-online-docs` 会话，授权键由项目、会话、供应商、API 地址和 URL origin 组成，隐藏页面统一拒绝弹窗、下载、权限请求和未登记页面导航。
+正式运行链为：渲染页面 → preload 安全桥 → 主进程会话服务 → 上下文校验 → 工具型文档查询循环 → 本地内容读取或在线正文读取 → OpenAI-compatible 模型 API → 持久化回答、来源和步骤。模型首轮不接收项目正文，只能调用 `list_context_documents`、`search_documents`、`search_document_content` 和 `read_document` 四个只读工具；所有工具参数在主进程校验。本地项目文件同时校验规范化路径与 `realpath` 边界；模型和历史使用移除用户信息、查询参数及片段的展示 URL，完整登记 URL 只留在当前读取任务内存。`OnlineDocumentSessionService` 统一管理 `persist:project-docs-online-docs` 会话、默认拒绝权限策略、登录后原文档验证、Cookie/站点存储刷新和按平台清理；在线预览、认证窗口与隐藏读取窗口不得各自维护独立登录状态。AI 正文读取授权键仍由项目、会话、模型供应商、API 地址和 URL origin 组成，不与网站登录态合并。隐藏页面统一拒绝弹窗、下载、权限请求和未登记页面导航。
 
 智能体输入和运行上限属于主进程契约：问题 8,000 字符、模型响应体 2,000,000 字节、单文档证据 20,000 字符、累计证据 120,000 字符；本地正文搜索单文件 512,000 字节、单轮 4,000,000 字节或 200 个文档且最长 5 秒；页面加载和提取共享 15 秒截止时间。`AgentToolExecutionResult` 区分无证据、元数据证据和正文证据，正文问题未取得正文时返回确定性的证据不足结果，不直接采用模型生成的事实。

@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ChevronRight, FolderOpen, Settings } from 'lucide-react';
-import type { SimpleModeDockAction, SimpleModeDockSnapshot } from '../../shared/types';
+import type { SimpleModeDockSnapshot } from '../../shared/types';
 import './dock.css';
 
 const FALLBACK_SNAPSHOT: SimpleModeDockSnapshot = {
@@ -10,12 +9,16 @@ const FALLBACK_SNAPSHOT: SimpleModeDockSnapshot = {
   errorMessage: null
 };
 
+const HOVER_EXPAND_DELAY_MS = 220;
+const DRAG_EXPAND_SUPPRESSION_PX = 3;
+
 const projectDocs = window.projectDocs;
 
 function DockApp(): JSX.Element {
   const [snapshot, setSnapshot] = useState<SimpleModeDockSnapshot>(FALLBACK_SNAPSHOT);
+  const hoverExpandTimerRef = useRef<number | null>(null);
   const lastDragScreenYRef = useRef<number | null>(null);
-  const shouldIgnoreNextClickRef = useRef<boolean>(false);
+  const dragDistanceRef = useRef<number>(0);
 
   useEffect(() => {
     if (!projectDocs) {
@@ -39,44 +42,37 @@ function DockApp(): JSX.Element {
     };
   }, []);
 
-  function requestAction(action: SimpleModeDockAction): void {
-    void projectDocs?.requestSimpleModeDockAction(action);
+  function cancelHoverExpand(): void {
+    if (hoverExpandTimerRef.current !== null) {
+      window.clearTimeout(hoverExpandTimerRef.current);
+      hoverExpandTimerRef.current = null;
+    }
   }
 
-  function stopDockActionPointerEvent(event: React.PointerEvent<HTMLButtonElement>): void {
-    event.stopPropagation();
+  function requestExpand(): void {
+    cancelHoverExpand();
+    void projectDocs?.requestSimpleModeDockAction('expand');
   }
 
-  function requestDockActionFromPointerEvent(
-    event: React.PointerEvent<HTMLButtonElement>,
-    action: SimpleModeDockAction
-  ): void {
+  function scheduleHoverExpand(): void {
+    cancelHoverExpand();
+    hoverExpandTimerRef.current = window.setTimeout(() => {
+      hoverExpandTimerRef.current = null;
+      if (lastDragScreenYRef.current === null) {
+        requestExpand();
+      }
+    }, HOVER_EXPAND_DELAY_MS);
+  }
+
+  function beginDockDrag(event: React.PointerEvent<HTMLDivElement>): void {
     if (event.button !== 0) {
       return;
     }
 
-    event.preventDefault();
-    event.stopPropagation();
-    shouldIgnoreNextClickRef.current = true;
-    requestAction(action);
-  }
-
-  function requestDockActionFromClick(action: SimpleModeDockAction): void {
-    if (shouldIgnoreNextClickRef.current) {
-      shouldIgnoreNextClickRef.current = false;
-      return;
-    }
-
-    requestAction(action);
-  }
-
-  function beginDockDrag(event: React.PointerEvent<HTMLDivElement>): void {
-    if (event.button !== 0 || isDockActionTarget(event.target)) {
-      return;
-    }
-
+    cancelHoverExpand();
     event.preventDefault();
     lastDragScreenYRef.current = event.screenY;
+    dragDistanceRef.current = 0;
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
@@ -92,6 +88,7 @@ function DockApp(): JSX.Element {
     }
 
     lastDragScreenYRef.current = event.screenY;
+    dragDistanceRef.current += Math.abs(deltaY);
     void projectDocs?.moveSimpleModeDockAlongEdge({ deltaY });
   }
 
@@ -100,9 +97,15 @@ function DockApp(): JSX.Element {
       return;
     }
 
+    const wasDragged = dragDistanceRef.current > DRAG_EXPAND_SUPPRESSION_PX;
     lastDragScreenYRef.current = null;
+    dragDistanceRef.current = 0;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+
+    if (event.type === 'pointerup' && !wasDragged) {
+      requestExpand();
     }
   }
 
@@ -110,62 +113,24 @@ function DockApp(): JSX.Element {
 
   return (
     <div
-      className="dock-shell"
-      title={title}
+      className={snapshot.errorMessage ? 'dock-shell has-error' : 'dock-shell'}
+      role="button"
+      aria-label={`展开 ${title}`}
+      title={`${title}：悬停或点击展开，按住拖动可沿边缘移动`}
+      onPointerEnter={scheduleHoverExpand}
+      onPointerLeave={cancelHoverExpand}
       onPointerDown={beginDockDrag}
       onPointerMove={moveDockAlongEdge}
       onPointerUp={endDockDrag}
       onPointerCancel={endDockDrag}
       onLostPointerCapture={endDockDrag}
     >
-      <div className="dock-brand" aria-hidden="true">PD</div>
-      <button
-        className="dock-action"
-        type="button"
-        title="展开窗口"
-        aria-label="展开窗口"
-        onPointerDown={stopDockActionPointerEvent}
-        onPointerUp={(event) => requestDockActionFromPointerEvent(event, 'expand')}
-        onClick={() => requestDockActionFromClick('expand')}
-      >
-        <ChevronRight size={18} />
-      </button>
-      <button
-        className="dock-action"
-        type="button"
-        title="项目列表"
-        aria-label="项目列表"
-        onPointerDown={stopDockActionPointerEvent}
-        onPointerUp={(event) => requestDockActionFromPointerEvent(event, 'openProjectList')}
-        onClick={() => requestDockActionFromClick('openProjectList')}
-      >
-        <FolderOpen size={18} />
-      </button>
-      <button
-        className="dock-action"
-        type="button"
-        title="设置"
-        aria-label="设置"
-        onPointerDown={stopDockActionPointerEvent}
-        onPointerUp={(event) => requestDockActionFromPointerEvent(event, 'openSettings')}
-        onClick={() => requestDockActionFromClick('openSettings')}
-      >
-        <Settings size={18} />
-      </button>
-      <div className="dock-project-label" title={title}>
-        {snapshot.projectLabel}
-      </div>
+      <div className="dock-grip" aria-hidden="true" />
       {snapshot.errorMessage && (
-        <div className="dock-error" title={snapshot.errorMessage} role="status">
-          !
-        </div>
+        <div className="dock-error-dot" title={snapshot.errorMessage} role="status" />
       )}
     </div>
   );
-}
-
-function isDockActionTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && Boolean(target.closest('.dock-action'));
 }
 
 createRoot(document.getElementById('root') as HTMLElement).render(

@@ -2,21 +2,23 @@ import {
   BrowserWindow,
   type DownloadItem,
   type Event,
-  type Session,
   type WebContents
 } from 'electron';
 import type { DocumentItem } from '../../shared/types';
-import { ONLINE_DOCUMENT_USER_AGENT, ONLINE_DOCUMENT_WEBVIEW_PARTITION } from '../../shared/onlinePreview';
+import {
+  isAllowedOnlineDocumentReaderNavigation,
+  isOnlineDocumentLoginUrl,
+  ONLINE_DOCUMENT_USER_AGENT,
+  ONLINE_DOCUMENT_WEBVIEW_PARTITION
+} from '../../shared/onlinePreview';
 import type { AgentOnlineDocumentReadResult } from './projectAgent';
+import { onlineDocumentSessionService } from './onlineDocumentSessionService';
 
 export const ONLINE_DOCUMENT_LOAD_TIMEOUT_MS = 15_000;
 export const ONLINE_DOCUMENT_TEXT_LIMIT = 20_000;
-
-interface RestrictedSessionState {
-  readerWebContentsIds: Set<number>;
-}
-
-const restrictedSessionStates = new Map<Session, RestrictedSessionState>();
+export const ONLINE_DOCUMENT_EXTRACTION_BUDGET_MS = 12_000;
+export const ONLINE_DOCUMENT_EXTRACTION_POLL_INTERVAL_MS = 600;
+export const ONLINE_DOCUMENT_MIN_EXTRACTED_CHARACTERS = 80;
 
 interface ExtractedOnlineDocument {
   text: string;
@@ -24,6 +26,52 @@ interface ExtractedOnlineDocument {
   hasPasswordField: boolean;
   canvasCount: number;
   truncated: boolean;
+}
+
+/**
+ * 从一个已经加载完成的页面（如应用内在线预览视图）提取正文。
+ * 页面 URL 必须与登记的文档 URL 同一身份；任何不满足或提取不到正文的情况
+ * 返回 null，由调用方回退到隐藏读取窗口给出统一的失败原因。
+ */
+export async function extractOnlineDocumentTextFromLoadedPage(
+  webContents: WebContents,
+  registeredUrlValue: string
+): Promise<AgentOnlineDocumentReadResult | null> {
+  const registeredUrl = parseHttpUrl(registeredUrlValue);
+  if (!registeredUrl || webContents.isDestroyed() || webContents.isLoading()) {
+    return null;
+  }
+  const currentUrl = parseHttpUrl(webContents.getURL());
+  if (!currentUrl || !isAllowedOnlineDocumentReaderNavigation(registeredUrl, currentUrl)) {
+    return null;
+  }
+
+  let extracted: ExtractedOnlineDocument;
+  try {
+    extracted = await webContents.executeJavaScript(
+      ONLINE_DOCUMENT_TEXT_EXTRACTION_SCRIPT,
+      true
+    ) as ExtractedOnlineDocument;
+  } catch {
+    return null;
+  }
+  if (
+    extracted.hasPasswordField
+    || isOnlineDocumentLoginUrl(webContents.getURL())
+    || looksLikeLoginPage(extracted.title, extracted.text)
+  ) {
+    return null;
+  }
+
+  const content = cleanExtractedText(extracted.text);
+  if (!content || (extracted.canvasCount > 0 && content.length < 80)) {
+    return null;
+  }
+  return {
+    readStatus: 'included',
+    content,
+    reason: extracted.truncated ? '在线正文超过 20,000 字符，已截断' : undefined
+  };
 }
 
 export async function readOnlineDocumentText(
@@ -42,6 +90,7 @@ export async function readOnlineDocumentText(
     throw new OnlineDocumentAbortError();
   }
 
+  onlineDocumentSessionService.getSession();
   const readerWindow = new BrowserWindow({
     show: false,
     width: 1024,
@@ -59,11 +108,10 @@ export async function readOnlineDocumentText(
   let blockedNavigationUrl: string | null = null;
   let navigationListenersAttached = false;
   let downloadListenerAttached = false;
-  let releasePermissionRestrictions: (() => void) | null = null;
 
   const preventExternalNavigation = (event: Event, url: string): void => {
     const nextUrl = parseHttpUrl(url);
-    if (!nextUrl || !isRegisteredDocumentUrl(nextUrl, registeredUrl)) {
+    if (!nextUrl || !isAllowedOnlineDocumentReaderNavigation(registeredUrl, nextUrl)) {
       blockedNavigationUrl = url;
       event.preventDefault();
     }
@@ -85,9 +133,9 @@ export async function readOnlineDocumentText(
     navigationListenersAttached = true;
     readerSession.on('will-download', preventReaderDownload);
     downloadListenerAttached = true;
-    releasePermissionRestrictions = restrictReaderPermissions(webContents);
 
     const readOperation = (async (): Promise<AgentOnlineDocumentReadResult> => {
+      const readStartedAt = Date.now();
       try {
         await webContents.loadURL(registeredUrl.toString());
       } catch (error) {
@@ -100,20 +148,64 @@ export async function readOnlineDocumentText(
         return createBlockedNavigationResult(blockedNavigationUrl);
       }
 
-      const finalUrl = webContents.getURL();
-      const parsedFinalUrl = parseHttpUrl(finalUrl);
-      if (!parsedFinalUrl || !isRegisteredDocumentUrl(parsedFinalUrl, registeredUrl)) {
-        return createBlockedNavigationResult(finalUrl);
+      const verifyCurrentUrl = (): AgentOnlineDocumentReadResult | null => {
+        const finalUrl = webContents.getURL();
+        const parsedFinalUrl = parseHttpUrl(finalUrl);
+        if (!parsedFinalUrl || !isAllowedOnlineDocumentReaderNavigation(registeredUrl, parsedFinalUrl)) {
+          return createBlockedNavigationResult(finalUrl);
+        }
+        return null;
+      };
+      const blockedResult = verifyCurrentUrl();
+      if (blockedResult) {
+        return blockedResult;
       }
-      const extracted = await webContents.executeJavaScript(
-        ONLINE_DOCUMENT_TEXT_EXTRACTION_SCRIPT,
-        true
-      ) as ExtractedOnlineDocument;
+      const runExtraction = async (): Promise<ExtractedOnlineDocument> => {
+        return await webContents.executeJavaScript(
+          ONLINE_DOCUMENT_TEXT_EXTRACTION_SCRIPT,
+          true
+        ) as ExtractedOnlineDocument;
+      };
+
+      // 在线文档平台多为 SPA：did-finish-load 后正文才异步渲染，
+      // 因此轮询等待可见正文出现；短正文连续两次稳定不变则提前结束。
+      let extracted = await runExtraction();
+      let stableText = cleanExtractedText(extracted.text);
+      const extractionDeadlineAt = readStartedAt + ONLINE_DOCUMENT_EXTRACTION_BUDGET_MS;
+      while (
+        !blockedNavigationUrl
+        && !extracted.hasPasswordField
+        && stableText.length < ONLINE_DOCUMENT_MIN_EXTRACTED_CHARACTERS
+        && Date.now() + ONLINE_DOCUMENT_EXTRACTION_POLL_INTERVAL_MS < extractionDeadlineAt
+      ) {
+        await waitBeforeNextExtraction();
+        if (signal?.aborted) {
+          throw new OnlineDocumentAbortError();
+        }
+        if (webContents.isDestroyed()) {
+          break;
+        }
+        extracted = await runExtraction();
+        const nextText = cleanExtractedText(extracted.text);
+        const isStableShortContent = nextText.length > 0 && nextText === stableText;
+        stableText = nextText;
+        if (isStableShortContent) {
+          break;
+        }
+      }
       if (blockedNavigationUrl) {
         return createBlockedNavigationResult(blockedNavigationUrl);
       }
-      if (extracted.hasPasswordField || isLoginUrl(finalUrl) || looksLikeLoginPage(extracted.title, extracted.text)) {
-        return { readStatus: 'login-required', reason: '登录会话已失效，请在在线预览中重新登录' };
+      const blockedAfterExtraction = verifyCurrentUrl();
+      if (blockedAfterExtraction) {
+        return blockedAfterExtraction;
+      }
+      if (
+        extracted.hasPasswordField
+        || isOnlineDocumentLoginUrl(webContents.getURL())
+        || looksLikeLoginPage(extracted.title, extracted.text)
+      ) {
+        return { readStatus: 'login-required', reason: '需要登录：请在应用内打开该文档的在线预览并完成登录（系统浏览器里的登录不生效）' };
       }
 
       const content = cleanExtractedText(extracted.text);
@@ -164,73 +256,15 @@ export async function readOnlineDocumentText(
     } catch (error) {
       console.warn('Failed to remove online document download restriction:', toSafeErrorCode(error));
     }
-    try {
-      releasePermissionRestrictions?.();
-    } catch (error) {
-      console.warn('Failed to remove online document permission restrictions:', toSafeErrorCode(error));
-    }
     if (!readerWindow.isDestroyed()) {
       readerWindow.destroy();
     }
   }
 }
 
-function restrictReaderPermissions(webContents: WebContents): () => void {
-  const readerSession = webContents.session;
-  let state = restrictedSessionStates.get(readerSession);
-  if (!state) {
-    state = { readerWebContentsIds: new Set<number>() };
-    const capturedState = state;
-    try {
-      readerSession.setPermissionCheckHandler((requestingWebContents) => {
-        return !requestingWebContents || !capturedState.readerWebContentsIds.has(requestingWebContents.id);
-      });
-      readerSession.setPermissionRequestHandler((requestingWebContents, _permission, callback) => {
-        // 非后台 reader 维持 Electron 默认允许行为，正常在线预览不受限制。
-        callback(!capturedState.readerWebContentsIds.has(requestingWebContents.id));
-      });
-      restrictedSessionStates.set(readerSession, state);
-    } catch (error) {
-      readerSession.setPermissionCheckHandler(null);
-      readerSession.setPermissionRequestHandler(null);
-      throw error;
-    }
-  }
-
-  state.readerWebContentsIds.add(webContents.id);
-  let released = false;
-  return (): void => {
-    if (released) {
-      return;
-    }
-    released = true;
-    state.readerWebContentsIds.delete(webContents.id);
-    if (state.readerWebContentsIds.size > 0) {
-      return;
-    }
-    restrictedSessionStates.delete(readerSession);
-    try {
-      readerSession.setPermissionCheckHandler(null);
-    } catch (error) {
-      console.warn('Failed to clear online document permission check handler:', toSafeErrorCode(error));
-    }
-    try {
-      readerSession.setPermissionRequestHandler(null);
-    } catch (error) {
-      console.warn('Failed to clear online document permission request handler:', toSafeErrorCode(error));
-    }
-  };
-}
-
-function isRegisteredDocumentUrl(candidate: URL, registered: URL): boolean {
-  return candidate.origin === registered.origin
-    && candidate.pathname === registered.pathname
-    && candidate.search === registered.search;
-}
-
 function createBlockedNavigationResult(url: string): AgentOnlineDocumentReadResult {
-  return isLoginUrl(url)
-    ? { readStatus: 'login-required', reason: '登录会话已失效，请在在线预览中重新登录' }
+  return isOnlineDocumentLoginUrl(url)
+    ? { readStatus: 'login-required', reason: '需要登录：请在应用内打开该文档的在线预览并完成登录（系统浏览器里的登录不生效）' }
     : { readStatus: 'unsupported', reason: '页面尝试跳转到未登记 URL，已阻止读取' };
 }
 
@@ -312,13 +346,19 @@ function parseHttpUrl(value: string): URL | null {
   }
 }
 
-function isLoginUrl(value: string): boolean {
-  return /(?:login|signin|sign-in|auth|passport|oauth)/i.test(value);
+function looksLikeLoginPage(title: string, text: string): boolean {
+  // 只有在页面几乎没有正文时才用关键词启发式判断登录页，
+  // 避免把正文碰巧提到“登录”的真实文档误判为会话失效。
+  const compactText = text.trim();
+  if (compactText.length >= 200) {
+    return false;
+  }
+  const sample = `${title}\n${compactText}`;
+  return /登录|扫码|sign\s*in|log\s*in/i.test(sample);
 }
 
-function looksLikeLoginPage(title: string, text: string): boolean {
-  const sample = `${title}\n${text.slice(0, 800)}`;
-  return /登录|重新登录|账号登录|sign\s*in|log\s*in/i.test(sample);
+function waitBeforeNextExtraction(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ONLINE_DOCUMENT_EXTRACTION_POLL_INTERVAL_MS));
 }
 
 async function withTimeoutAndAbort<T>(

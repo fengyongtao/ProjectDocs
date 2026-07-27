@@ -1,6 +1,6 @@
 {
   "name": "project-docs-client",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Project document management client",
   "author": "Feng Yongtao",
   "private": true,
@@ -14,7 +14,10 @@
     "build": "tsc --noEmit && electron-vite build",
     "dist": "npm run build && electron-builder --win portable --x64",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:coverage": "vitest run --coverage",
+    "test:watch": "vitest",
+    "test:file": "vitest run --reporter=verbose",
+    "hooks:install": "node scripts/install-hooks.mjs"
   },
   "build": {
     "appId": "com.fengyongtao.projectdocs",
@@ -65,9 +68,11 @@
     "@types/node": "^22.10.2",
     "@types/react": "^18.3.17",
     "@types/react-dom": "^18.3.5",
+    "@vitest/coverage-v8": "^2.1.8",
     "electron": "^33.3.1",
     "electron-builder": "^24.13.3",
     "eslint": "^9.17.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
     "globals": "^15.14.0",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.18.0",

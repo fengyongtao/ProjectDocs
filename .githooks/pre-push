@@ -1,0 +1,26 @@
+#!/bin/sh
+# Pre-push hook: 最小化接受前校验闸门
+# 在 push 前运行 typecheck (tsc --noEmit) 与测试 (vitest run)。
+# 跳过方式: git push --no-verify
+
+echo ""
+echo "▶ Pre-push gate: typecheck + tests..."
+echo ""
+
+npm run typecheck
+if [ $? -ne 0 ]; then
+  echo ""
+  echo "✖ Typecheck failed — push aborted."
+  exit 1
+fi
+
+npm run test
+if [ $? -ne 0 ]; then
+  echo ""
+  echo "✖ Tests failed — push aborted."
+  exit 1
+fi
+
+echo ""
+echo "✔ All checks passed. Pushing..."
+exit 0

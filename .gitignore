@@ -6,4 +6,6 @@ dist/
 .worktrees/
 coverage/
 .vitest/
+.vscode/
+.qoder/
 *.log

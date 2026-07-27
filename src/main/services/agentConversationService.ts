@@ -8,6 +8,7 @@ import type {
   CancelAgentConversationRunInput,
   CreateAgentConversationInput,
   DeleteAgentConversationInput,
+  EditAgentConversationMessageInput,
   ProjectDetails,
   RenameAgentConversationInput,
   SendAgentConversationMessageInput
@@ -23,18 +24,23 @@ import {
 const MAX_PERSISTED_HISTORY_MESSAGES = 12;
 const MAX_PERSISTED_HISTORY_CHARACTERS = 40_000;
 const DEFAULT_CONVERSATION_TITLE = '新对话';
+const STREAM_EMIT_INTERVAL_MS = 60;
 
 interface ActiveAgentRun {
   controller: AbortController;
   conversation: AgentConversation;
   assistantMessageId: string;
   saveChain: Promise<AgentConversation>;
+  streamedContent: string;
+  lastEmitAt: number;
+  onUpdate?: (conversation: AgentConversation) => void;
 }
 
 export interface AgentConversationRunContext {
   details: ProjectDetails;
   model: AgentModelConfig;
-  runtime?: Omit<AgentRuntimeDependencies, 'signal' | 'onStep'>;
+  runtime?: Omit<AgentRuntimeDependencies, 'signal' | 'onStep' | 'onToken'>;
+  onUpdate?: (conversation: AgentConversation) => void;
 }
 
 /**
@@ -151,7 +157,10 @@ export class AgentConversationService {
         controller,
         conversation,
         assistantMessageId: assistantMessage.id,
-        saveChain: Promise.resolve(conversation)
+        saveChain: Promise.resolve(conversation),
+        streamedContent: '',
+        lastEmitAt: 0,
+        onUpdate: runContext.onUpdate
       };
       this.activeRuns.set(runKey, activeRun);
 
@@ -170,6 +179,9 @@ export class AgentConversationService {
             signal: controller.signal,
             onStep: async (step) => {
               await this.updateRunStep(activeRun!, step);
+            },
+            onToken: (delta) => {
+              this.appendStreamedContent(activeRun!, delta);
             }
           }
         );
@@ -233,7 +245,66 @@ export class AgentConversationService {
     return this.store.save(activeRun.conversation);
   }
 
+  /**
+   * Edits a previously asked question: truncates the target user message and every
+   * message after it, then reruns the main send flow with the revised question so the
+   * trailing turn is regenerated instead of duplicated.
+   */
+  async editMessage(
+    input: EditAgentConversationMessageInput,
+    runContext: AgentConversationRunContext
+  ): Promise<AgentConversation> {
+    const question = input.question.trim();
+    if (!question) {
+      throw new Error('问题不能为空');
+    }
+    if (question.length > MAX_AGENT_QUESTION_CHARACTERS) {
+      throw new Error(`问题不能超过 ${MAX_AGENT_QUESTION_CHARACTERS.toLocaleString('en-US')} 个字符`);
+    }
+
+    const runKey = createRunKey(input.projectId, input.conversationId);
+    if (this.busyConversationKeys.has(runKey)) {
+      throw new Error('当前会话正在查询文档，请停止后再编辑消息');
+    }
+
+    const conversation = await this.get(input.projectId, input.conversationId);
+    if (conversation.projectId !== runContext.details.project.id) {
+      throw new Error('会话所属项目与当前项目不一致');
+    }
+    const target = conversation.messages.find((message) => message.id === input.messageId);
+    if (!target) {
+      throw new Error(`无法找到要编辑的会话消息：${input.messageId}`);
+    }
+    if (target.role !== 'user') {
+      throw new Error('只能编辑自己发送的问题');
+    }
+
+    await this.store.truncateFromMessage({
+      projectId: input.projectId,
+      conversationId: input.conversationId,
+      messageId: input.messageId
+    });
+
+    return this.sendMessage(
+      {
+        projectId: input.projectId,
+        conversationId: input.conversationId,
+        question
+      },
+      runContext
+    );
+  }
+
   private async updateRunStep(activeRun: ActiveAgentRun, step: AgentRunStep): Promise<void> {
+    // A new tool round clears any transient preamble text the model streamed before
+    // deciding to call a tool, so only the final answer remains in the message body.
+    if ((step.kind === 'search' || step.kind === 'read') && activeRun.streamedContent) {
+      activeRun.streamedContent = '';
+      updateAssistantMessage(activeRun.conversation, activeRun.assistantMessageId, (message) => ({
+        ...message,
+        content: ''
+      }));
+    }
     updateAssistantMessage(activeRun.conversation, activeRun.assistantMessageId, (message) => {
       const steps = [...(message.steps ?? [])];
       const existingIndex = steps.findIndex((candidate) => candidate.id === step.id);
@@ -245,10 +316,37 @@ export class AgentConversationService {
       return { ...message, steps };
     });
     activeRun.conversation.updatedAt = new Date().toISOString();
+    this.emitConversationUpdate(activeRun, true);
     activeRun.saveChain = activeRun.saveChain
       .catch(() => activeRun.conversation)
       .then(() => this.store.save(activeRun.conversation));
     await activeRun.saveChain;
+  }
+
+  private appendStreamedContent(activeRun: ActiveAgentRun, delta: string): void {
+    if (!delta) {
+      return;
+    }
+    activeRun.streamedContent += delta;
+    const nextContent = activeRun.streamedContent;
+    updateAssistantMessage(activeRun.conversation, activeRun.assistantMessageId, (message) => ({
+      ...message,
+      content: nextContent
+    }));
+    activeRun.conversation.updatedAt = new Date().toISOString();
+    this.emitConversationUpdate(activeRun, false);
+  }
+
+  private emitConversationUpdate(activeRun: ActiveAgentRun, force: boolean): void {
+    if (!activeRun.onUpdate) {
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - activeRun.lastEmitAt < STREAM_EMIT_INTERVAL_MS) {
+      return;
+    }
+    activeRun.lastEmitAt = now;
+    activeRun.onUpdate(activeRun.conversation);
   }
 
   private async interruptStaleConversation(conversation: AgentConversation): Promise<AgentConversation> {

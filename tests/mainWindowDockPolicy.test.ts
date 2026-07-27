@@ -61,7 +61,7 @@ describe('main window dock policy', () => {
 
     expect(dockHandler).toContain('const isDockShown = await showSimpleModeDockWindow(currentBounds);');
     expect(dockHandler).toContain('if (!isDockShown)');
-    expect(showDockHandler).toContain('dockWindow.show();');
+    expect(showDockHandler).toContain('dockWindow.showInactive();');
     expect(dockHandler).toContain('window.hide();');
     expect(showDockHandler).toContain('await simpleModeDockWindowLoadPromise;');
     expect(showDockHandler).toContain("console.warn('Failed to load simple mode dock renderer:'");

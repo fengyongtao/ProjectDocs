@@ -40,6 +40,7 @@ const MAX_FINAL_WITHOUT_TOOL_ATTEMPTS = 2;
 export interface AgentRuntimeDependencies extends AgentToolRuntimeDependencies {
   signal?: AbortSignal;
   onStep?: (step: AgentRunStep) => void | Promise<void>;
+  onToken?: (delta: string) => void;
 }
 
 export async function askProjectAgent(
@@ -79,7 +80,8 @@ export async function askProjectAgent(
       config,
       messages,
       DOCUMENT_QUERY_AGENT_TOOLS,
-      dependencies.signal
+      dependencies.signal,
+      dependencies.onToken
     );
     throwIfAborted(dependencies.signal);
     messages.push(turn.assistantMessage);
@@ -128,7 +130,7 @@ export async function askProjectAgent(
         await updateStep(completeStep(answerStep, '没有取得足以回答问题的文档证据'), steps, dependencies);
         return {
           content: requiresBodyEvidence
-            ? '未读取到可用于回答此问题的文档正文，因此无法基于项目内容确认。请查看来源状态、重新登录或调整上下文后重试。'
+            ? '未读取到可用于回答此问题的文档正文，因此无法基于项目内容确认。请查看来源状态：如提示“需要登录”，请点击该来源在内置浏览器中打开并登录后重试。'
             : '未取得可用于回答此问题的文档元数据或正文，因此无法基于项目内容确认。请调整关键词或上下文后重试。',
           sources,
           truncated: toolExecutor.isTruncated(),

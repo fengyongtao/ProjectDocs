@@ -5,10 +5,12 @@ import type {
   AddOnlineDocumentInput,
   AddRemoteDirectoryInput,
   AskAgentInput,
+  AgentConversationUpdateEvent,
   CancelAgentConversationRunInput,
   CreateDirectoryInput,
   CreateAgentConversationInput,
   DeleteAgentConversationInput,
+  EditAgentConversationMessageInput,
   OnlineDocumentAuthEvent,
   ProjectDocsApi,
   RenameDirectoryInput,
@@ -46,6 +48,13 @@ const api: ProjectDocsApi = {
     ipcRenderer.invoke('agent:conversations:send', input),
   cancelAgentConversationRun: (input: CancelAgentConversationRunInput) =>
     ipcRenderer.invoke('agent:conversations:cancel', input),
+  editAgentConversationMessage: (input: EditAgentConversationMessageInput) =>
+    ipcRenderer.invoke('agent:conversations:edit', input),
+  onAgentConversationUpdate: (listener) => {
+    const handler = (_event: IpcRendererEvent, payload: AgentConversationUpdateEvent): void => listener(payload);
+    ipcRenderer.on('agent:conversations:update', handler);
+    return () => ipcRenderer.removeListener('agent:conversations:update', handler);
+  },
   listProjects: (workspacePath: string) => ipcRenderer.invoke('workspace:listProjects', workspacePath),
   createProject: (workspacePath: string, name: string) => ipcRenderer.invoke('project:create', workspacePath, name),
   openProject: (projectId: string) => ipcRenderer.invoke('project:open', projectId),
@@ -79,6 +88,7 @@ const api: ProjectDocsApi = {
   setOnlineDocumentViewBounds: (bounds) => ipcRenderer.invoke('online-document-view:set-bounds', bounds),
   setOnlineDocumentViewVisible: (visible) => ipcRenderer.invoke('online-document-view:set-visible', visible),
   hideOnlineDocumentView: () => ipcRenderer.invoke('online-document-view:hide'),
+  clearOnlineDocumentSession: (url: string) => ipcRenderer.invoke('online-document-auth:clear-session', url),
   setSimpleModeDocked: (docked) => ipcRenderer.invoke('window:set-simple-mode-docked', docked),
   updateSimpleModeDockSnapshot: (snapshot) => ipcRenderer.invoke('window:update-simple-mode-dock-snapshot', snapshot),
   getSimpleModeDockSnapshot: () => ipcRenderer.invoke('window:get-simple-mode-dock-snapshot'),

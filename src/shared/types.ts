@@ -155,6 +155,17 @@ export interface CancelAgentConversationRunInput {
   conversationId: string;
 }
 
+export interface EditAgentConversationMessageInput {
+  projectId: string;
+  conversationId: string;
+  messageId: string;
+  question: string;
+}
+
+export interface AgentConversationUpdateEvent {
+  conversation: AgentConversation;
+}
+
 export interface WorkspaceSettings {
   workspacePath: string | null;
   lastProjectId: string | null;
@@ -164,10 +175,12 @@ export interface WorkspaceSettings {
 
 export interface AppLayoutSettings {
   sidebarWidth: number;
+  agentPanelWidth: number;
   sidebarOpen: boolean;
   documentDetailsOpen: boolean;
   inspectorOpen: boolean;
   mode: AppLayoutMode;
+  edgeSnapEnabled: boolean;
 }
 
 export interface HotkeySettings {
@@ -231,9 +244,21 @@ export interface OnlineDocumentAuthEvent {
     | 'auth-window-created'
     | 'auth-window-navigated'
     | 'auth-window-loaded'
+    | 'auth-verification-started'
     | 'auth-session-persisted'
+    | 'auth-failed'
+    | 'auth-session-cleared'
     | 'auth-window-closed';
   url?: string;
+  platformId?: 'wecom' | 'wps';
+  reason?: string;
+  occurredAt: string;
+}
+
+export interface OnlineDocumentAuthState {
+  status: 'authenticated' | 'login-required' | 'failed' | 'cleared';
+  platformId: 'wecom' | 'wps' | null;
+  reason?: string;
   occurredAt: string;
 }
 
@@ -339,7 +364,9 @@ export interface ProjectDocsApi {
   renameAgentConversation: (input: RenameAgentConversationInput) => Promise<AgentConversation>;
   deleteAgentConversation: (input: DeleteAgentConversationInput) => Promise<void>;
   sendAgentConversationMessage: (input: SendAgentConversationMessageInput) => Promise<AgentConversation>;
+  editAgentConversationMessage: (input: EditAgentConversationMessageInput) => Promise<AgentConversation>;
   cancelAgentConversationRun: (input: CancelAgentConversationRunInput) => Promise<AgentConversation>;
+  onAgentConversationUpdate: (listener: (event: AgentConversationUpdateEvent) => void) => () => void;
   listProjects: (workspacePath: string) => Promise<ProjectInfo[]>;
   createProject: (workspacePath: string, name: string) => Promise<ProjectInfo>;
   openProject: (projectId: string) => Promise<ProjectDetails>;
@@ -376,6 +403,7 @@ export interface ProjectDocsApi {
   setOnlineDocumentViewBounds: (bounds: OnlineDocumentViewBounds) => Promise<void>;
   setOnlineDocumentViewVisible: (visible: boolean) => Promise<void>;
   hideOnlineDocumentView: () => Promise<void>;
+  clearOnlineDocumentSession: (url: string) => Promise<OnlineDocumentAuthState>;
   setSimpleModeDocked: (docked: boolean) => Promise<void>;
   updateSimpleModeDockSnapshot: (snapshot: SimpleModeDockSnapshotInput) => Promise<void>;
   getSimpleModeDockSnapshot: () => Promise<SimpleModeDockSnapshot>;
